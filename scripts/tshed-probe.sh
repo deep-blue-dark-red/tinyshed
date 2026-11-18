@@ -25,10 +25,17 @@ for h in "${hosts[@]}"; do
   dest=$(ts hosts --json 2>/dev/null | jq -r --arg n "$h" 'select(.name==$n) | .dest' | head -1)
   echo "== $h (${dest:-unknown dest}) =="
   if [ -z "$dest" ] || [ "$dest" = null ]; then echo "not registered in tshed; pass user@host manually"; rc=1; continue; fi
+  # dest may be a comma-separated alias list (host.local,alias) — try each part
   probe() {  # probe <dest> -> runs the script on the host
+    local part out
     case $1 in
       local:*) cd "${1#local:}" && sh -c "$2" ;;
-      *) ssh -o ConnectTimeout=$TMO -o BatchMode=yes "$1" sh -c "$2" ;;
+      *)
+        IFS=, read -ra parts <<<"$1"
+        for part in "${parts[@]}"; do
+          out=$(printf '%s' "$2" | ssh -o ConnectTimeout=$TMO -o BatchMode=yes "$part" sh -s 2>&1) && { printf '%s\n' "$out"; return 0; }
+        done
+        printf '%s\n' "$out"; return 1 ;;
     esac
   }
   if ! out=$(probe "$dest" '
@@ -38,7 +45,7 @@ for h in "${hosts[@]}"; do
     echo "mem-mac: $(vm_stat 2>/dev/null | head -2 | tail -1)"
     pmset -g batt 2>/dev/null | tail -1 | sed "s/^/battery-mac: /"
     cat /sys/class/power_supply/BAT*/capacity /sys/class/power_supply/BAT*/status 2>/dev/null | tr "\n" " " | sed "s/^/battery-linux: /"; echo
-    pgrep -fl "tinyshed.*serve" >/dev/null 2>&1 && echo "agent: running" || echo "agent: NOT RUNNING"
+    pgrep -fl "tinyshed.*(agent|serve)" >/dev/null 2>&1 && echo "agent: running" || echo "agent: NOT RUNNING"
   ' 2>&1); then
     echo "probe failed: $(head -1 <<<"$out")"
     [ "${dest#local:}" != "$dest" ] || echo "SUGGESTION: machine/network down or ssh key missing — jobs on it keep running."

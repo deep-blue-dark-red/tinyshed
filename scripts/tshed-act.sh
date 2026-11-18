@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# ts-act — safe interventions on the tshed fleet. Every mutation prints the
-# tshed command it runs, is logged to $TINYSHED_HOME/ts-act.log, and refuses to
+# tshed-act — safe interventions on the tshed fleet. Every mutation prints the
+# tshed command it runs, is logged to $TINYSHED_HOME/tshed-act.log, and refuses to
 # touch jobs owned by others unless --all is given. --dry prints without doing.
 #
-# Usage: ts-act.sh [--dry] [--all] <action> <args...>
+# Usage: tshed-act.sh [--dry] [--all] <action> <args...>
 #   pause-host HOST   pause every running job on HOST (cores return to the queue)
 #   resume-host HOST  resume paused jobs on HOST
 #   move ID HOST      re-pin a waiting job to another host (tshed edit -H)
@@ -17,8 +17,8 @@
 set -uo pipefail
 if [ -x ./tshed.py ]; then ts() { ./tshed.py "$@"; }
 elif command -v tshed >/dev/null; then ts() { tshed "$@"; }
-else echo "ts-act: tshed not found" >&2; exit 2; fi
-command -v jq >/dev/null || { echo "ts-act: jq not found" >&2; exit 2; }
+else echo "tshed-act: tshed not found" >&2; exit 2; fi
+command -v jq >/dev/null || { echo "tshed-act: jq not found" >&2; exit 2; }
 
 DRY=0; ALL=0
 while [ $# -gt 0 ]; do
@@ -32,7 +32,7 @@ done
 [ $# -ge 2 ] || { sed -n '2,16p' "$0" >&2; exit 2; }
 action=$1; arg2=${2-}; arg3=${3-}
 me=$(ts owner 2>/dev/null | head -1)
-LOG=${TINYSHED_HOME:-$HOME/.tinyshed}/ts-act.log
+LOG=${TINYSHED_HOME:-$HOME/.tinyshed}/tshed-act.log
 
 act() {  # act <why> <tshed args...>
   local why=$1; shift
@@ -66,7 +66,7 @@ pause-host|resume-host)
   jobs=$(ts ls -a --json 2>/dev/null | jq -c --arg h "$arg2" --arg s "$state" 'select(.host==$h and .state==$s)')
   [ -n "$jobs" ] || { echo "nothing to do: no $state jobs on $arg2"; exit 1; }
   each_job "$jobs" "$action $arg2" "$verb {}"
-  [ "$action" = pause-host ] && echo "NEXT: when safe again -> ts-act.sh resume-host $arg2 --all"
+  [ "$action" = pause-host ] && echo "NEXT: when safe again -> tshed-act.sh resume-host $arg2 --all"
   ;;
 move)
   [ -n "$arg3" ] || { echo "move needs ID HOST" >&2; exit 2; }

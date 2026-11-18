@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# ts-diagnose — deep dive into one anomaly tshed reports. Read-only.
+# tshed-diagnose — deep dive into one anomaly tshed reports. Read-only.
 # Made for a context-free agent: each mode prints findings, then SUGGESTIONs.
 #
-# Usage: ts-diagnose.sh <mode> <target>
+# Usage: tshed-diagnose.sh <mode> <target>
 #   down  HOST   why is a host unreachable: ssh error, direct ssh probe, jobs stuck on it
 #   job   ID     one job: show, log tail, python/proc state if running, error history of its name
 #   name  NAME   a job name: stats, recent runs and failures, matching errors across hosts
@@ -10,8 +10,8 @@
 set -uo pipefail
 if [ -x ./tshed.py ]; then ts() { ./tshed.py "$@"; }
 elif command -v tshed >/dev/null; then ts() { tshed "$@"; }
-else echo "ts-diagnose: tshed not found" >&2; exit 2; fi
-command -v jq >/dev/null || { echo "ts-diagnose: jq not found" >&2; exit 2; }
+else echo "tshed-diagnose: tshed not found" >&2; exit 2; fi
+command -v jq >/dev/null || { echo "tshed-diagnose: jq not found" >&2; exit 2; }
 case ${1-} in -h|--help) sed -n '2,9p' "$0"; exit 0 ;; esac
 [ $# -eq 2 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
 mode=$1; target=$2
@@ -62,7 +62,7 @@ host)
   jq -r '"battery: \(.battery // {"on_battery":false}|tostring)  warnings: \(.warnings)"' <<<"$h"
   H2 "running jobs on $target"
   ts ls -a --json 2>/dev/null | jq -r --arg h "$target" 'select(.host==$h and .state=="running") | "\(.id) \(.name) cpu%:\(.cpu_pct // "-") rss:\(.rss_mb // "-")MB prog:\(.progress // "-") eta:\((.eta // 0)|floor)s"'
-  echo "SUGGESTION: load >> cores or mem_avail low -> pause least-priority jobs or move queued ones (ts-act.sh)."
+  echo "SUGGESTION: load >> cores or mem_avail low -> pause least-priority jobs or move queued ones (tshed-act.sh)."
   ;;
 *) sed -n '2,9p' "$0" >&2; exit 2 ;;
 esac

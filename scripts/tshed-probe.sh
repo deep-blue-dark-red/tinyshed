@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# ts-probe — reach a tshed host directly over ssh (bypassing tshed) and report
+# tshed-probe — reach a tshed host directly over ssh (bypassing tshed) and report
 # why it is misbehaving: reachability, load, memory, disk, battery, agent alive.
 # Read-only on the host. Works when `tshed hosts` shows it stale or down.
 #
-# Usage: ts-probe.sh HOST... [--ssh SECS]
+# Usage: tshed-probe.sh HOST... [--ssh SECS]
 # Output: one section per host, each line "key: value"; ends with SUGGESTIONs.
 set -uo pipefail
 if [ -x ./tshed.py ]; then ts() { ./tshed.py "$@"; }
 elif command -v tshed >/dev/null; then ts() { tshed "$@"; }
-else echo "ts-probe: tshed not found" >&2; exit 2; fi
-command -v jq >/dev/null || { echo "ts-probe: jq not found" >&2; exit 2; }
+else echo "tshed-probe: tshed not found" >&2; exit 2; fi
+command -v jq >/dev/null || { echo "tshed-probe: jq not found" >&2; exit 2; }
 [ $# -ge 1 ] || { sed -n '2,8p' "$0"; exit 0; }
 
 TMO=8; hosts=()
@@ -48,6 +48,6 @@ for h in "${hosts[@]}"; do
   grep -q "agent: NOT RUNNING" <<<"$out" && \
     echo "SUGGESTION: agent dead but machine up: tshed install $h (reinstalls + restarts the agent)"
   grep -qE "([0-9]{2}%|9[0-9]%).*Discharg" <<<"$out" && \
-    echo "SUGGESTION: on battery and draining: scripts/ts-act.sh pause-host $h --all"
+    echo "SUGGESTION: on battery and draining: scripts/tshed-act.sh pause-host $h --all"
 done
 exit $rc

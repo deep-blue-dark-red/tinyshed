@@ -18,6 +18,9 @@ changing the code.
 | `btop-themes/`          | btop `.theme` files matching the built-in `tailwind-*` themes (for btop itself; tshed does not read them)                                                        |
 | `IDEAS_HEAP.md`         | considered, not scheduled (binary packaging). Do not build from it unasked                                                                                       |
 | `test_tshed.py`         | unit tests (stdlib unittest; temp `TINYSHED_HOME`, no ssh, no daemons). Not installed on hosts                                                                   |
+| `hagent.py`             | unrelated to tshed: unified headless interface over `claude -p` and `maki -p`; see `HAGENT.md`                                                                   |
+| `HAGENT.md`             | reference for `hagent.py`: flags, event model, session/cost semantics                                                                                             |
+| `test_hagent.py`        | unit tests for `hagent.py` (fake backends, no network)                                                                                                           |
 
 ## Invariants — do not break
 

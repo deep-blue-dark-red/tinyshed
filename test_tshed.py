@@ -1178,6 +1178,12 @@ class TestJobRow(unittest.TestCase):
         self.assertIn("(asked 4)", meta)
         self.assertIn("RAM claim: 1.3G (asked 4.9G)", meta)
 
+    def test_queued_rows_are_dimmed(self):
+        j = dict(state="queued", cancel=0, cpus=1, prio=0, host="h1", id="abcd1234", t=0, name="n", cmd="c")
+        segs = t.job_segs(j)
+        self.assertTrue(segs)
+        self.assertEqual({style for style, _ in segs}, {t.DIM})
+
 
 # ───────────────────────────────────────────────────────────────── CPU topology (read off the real hosts)
 
@@ -1750,6 +1756,156 @@ class TestKillSession(unittest.TestCase):
         while time.time() < deadline and child in t.session_pids(p.pid):
             time.sleep(0.05)
         self.assertEqual(t.session_pids(p.pid), [])
+
+
+class TestDependencies(LoopbackHost):
+    def add(self, name, after=(), host="h1", **spec):
+        return t.add_job(self.db, dict(name=name, cmd="true", **spec), host=host, parents=t.parent_ids(self.db, list(after)))
+
+    def state(self, jid):
+        return self.db.execute("SELECT state FROM jobs WHERE id=?", (jid,)).fetchone()[0]
+
+    def end(self, jid, state, eid, final=True):
+        """The host reports jid ended (state queued + final False: a failure that will be retried)."""
+        epoch = self.db.execute("SELECT epoch FROM hosts WHERE name='h1'").fetchone()[0] or "E"  # a real sync's, if one ran
+        t.ingest(self.db, "h1", epoch, [self.ev(eid, jid=jid, kind=state if final else "error", state=state, final=final)])
+
+    def test_child_waits_for_all_parents(self):
+        a, b = self.add("a"), self.add("b")
+        c = self.add("c", after=["a,b"])  # names, comma list
+        self.assertEqual(self.state(c), "held")
+        self.end(a, "done", 1)
+        self.assertEqual(self.state(c), "held")  # AND: b is not done yet
+        self.end(b, "done", 2)
+        self.assertEqual(self.state(c), "pending")
+        self.assertEqual([e["data"]["parents"] for e in self.fired if e["kind"] == "released"], [[a, b]])
+
+    def test_held_job_reaches_no_host(self):
+        a = self.add("a")
+        c = self.add("c", after=[a])
+        t.sync_host("h1")
+        self.assertEqual([j["id"] for d, r in self.sent for j in r["submit"]], [a])
+        self.assertEqual((self.host_state(a), self.host_state(c)), ("queued", None))
+        self.end(a, "done", 99)
+        t.sync_host("h1")
+        self.assertEqual(self.host_state(c), "queued")  # released: delivered at the next sync
+
+    def test_failed_parent_cancels_the_tree(self):
+        a = self.add("a")
+        b = self.add("b", after=[a])
+        c = self.add("c", after=[b])
+        self.end(a, "oom", 1)
+        self.assertEqual((self.state(b), self.state(c)), ("cancelled", "cancelled"))
+        why = {r[0]: t.unpack(r[1]).get("why") for r in self.db.execute("SELECT id, j FROM jobs")}
+        self.assertEqual((why[b], why[c]), ("parent %s ended oom" % a, "parent %s ended cancelled" % b))
+
+    def test_retrying_parent_keeps_child_waiting(self):
+        a = self.add("a", retries=2)
+        c = self.add("c", after=[a])
+        self.end(a, "queued", 1, final=False)  # attempt 1 failed, a retry is coming
+        self.assertEqual(self.state(c), "held")
+        self.end(a, "done", 2)
+        self.assertEqual(self.state(c), "pending")
+
+    def test_cancelled_parent_on_the_server(self):
+        a = self.add("a", host=None)
+        c = self.add("c", after=[a], host=None)
+        t.cancel(self.db, a)
+        self.assertEqual(self.state(c), "cancelled")
+
+    def test_release_missed_by_an_older_process(self):
+        """An old dashboard ingested the parent's end without releasing; the next sync_all catches up."""
+        a = self.add("a", host=None)
+        c = self.add("c", after=[a], host=None)
+        d = self.add("d", after=[a], host=None)
+        self.db.execute("UPDATE jobs SET state='done' WHERE id=?", (a,))
+        self.db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (d,))  # old cancel(): flag only
+        with mock.patch.object(t, "sync_host", lambda *a, **k: None):
+            t.sync_all()
+        self.assertEqual((self.state(c), self.state(d)), ("pending", "cancelled"))
+
+    def test_submit_checks_parents(self):
+        a = self.add("a")
+        self.end(a, "done", 1)
+        self.assertEqual(self.state(self.add("c", after=[a])), "pending")  # nothing left to wait for
+        f = self.add("f")
+        self.end(f, "error", 2)
+        with self.assertRaisesRegex(t.Fail, "already ended error"):
+            self.add("d", after=[f])
+        with self.assertRaisesRegex(t.Fail, "no such job"):
+            self.add("d", after=["nothing"])
+
+    def test_held_jobs_are_not_dispatched_forced_or_released_by_a_move(self):
+        self.db.execute("UPDATE hosts SET seen=?, status=? WHERE name='h1'",
+                        (time.time(), json.dumps(dict(free=8, cores=8, queued_cpus=0))))
+        a = self.add("a", host=None)
+        c = self.add("c", after=[a], host=None)
+        t.dispatch(self.db)
+        hosts = {r[0]: r[1] for r in self.db.execute("SELECT id, host FROM jobs")}
+        self.assertEqual((hosts[a], hosts[c]), ("h1", None))
+        with self.assertRaisesRegex(t.Fail, "waits for its parents"):
+            t.force_job(self.db, c)
+        t.move_job(self.db, c, "h2")
+        self.assertEqual(self.db.execute("SELECT host, state FROM jobs WHERE id=?", (c,)).fetchone()[:], ("h2", "held"))
+
+    def test_cli_after_flag_and_show(self):
+        a = self.add("a")
+        with mock.patch.dict(os.environ, NO_AGENT):
+            c = t.submit(self.db, ["-n", "c", "-H", "h1", "--after", a, "--", "true"])
+        j = t.job_row(self.db.execute("SELECT * FROM jobs WHERE id=?", (c,)).fetchone(), {"cmd": "true"})
+        self.assertEqual(j["parents"], [a])
+        self.assertIn("After: " + a, "".join(x for _, x in t.deps_segs(j)))
+
+
+class TestTree(unittest.TestCase):
+    J = staticmethod(lambda i, st="queued", par=(): dict(id=i, state=st, parents=list(par), name=i))
+
+    def test_children_sit_under_their_parent(self):
+        J = self.J
+        rows = [J("a", "running"), J("x"), J("b", par=["a"]), J("c", par=["a"]), J("d", par=["b"])]
+        got = [(j["tree"], j["id"]) for j in t.tree_order(rows)]
+        self.assertEqual(got, [("", "a"), ("├─ ", "b"), ("│  └─ ", "d"), ("└─ ", "c"), ("", "x")])
+
+    def test_sections_and_missing_parents(self):
+        J = self.J
+        rows = [J("y", "held", ["z"]), J("w", "held", ["gone"]), J("z", "done")]
+        self.assertEqual([(j["tree"], j["id"]) for j in t.tree_order(rows)], [("", "y"), ("", "w"), ("", "z")])
+
+    def test_several_parents_one_row(self):
+        J = self.J
+        out = t.tree_order([J("a"), J("b"), J("c", par=["b", "a"])])
+        self.assertEqual([j["id"] for j in out], ["a", "b", "c"])  # under its first parent, once
+        self.assertEqual(out[2]["tree"], "└─ ")
+
+    def test_deep_chain_keeps_the_name_column_width(self):
+        rows = [self.J("j0", "running")] + [self.J("j%d" % i, par=["j%d" % (i - 1)]) for i in range(1, 1500)]
+        out = t.tree_order(rows)  # no recursion limit
+        self.assertEqual(len(out), 1500)
+        widths = {len("".join(x for _, x in t.name_segs(j))) for j in out}
+        self.assertEqual(widths, {t.NAME_MAX + out[0]["tree_w"]})  # every row the same width
+        self.assertTrue(all(t.name_segs(j)[1][1].startswith(j["name"]) for j in out))  # names never cut
+
+    def test_header_widens_with_the_tree(self):
+        J = lambda i, name, par=(): dict(self.J(i, par=par), name=name)  # 8-character ids, as real ones
+        out = t.tree_order([J("aaaa0001", "dt-fetch"), J("aaaa0002", "dt-prep-a", ["aaaa0001"]), J("aaaa0003", "dt-train-a1", ["aaaa0002"])])
+        head = t.job_head(out[0]["tree_w"])
+        row = "".join(x for _, x in t.job_segs(dict(out[2], cmd="sleep 1", prio=0, host="m3", cancel=0, t=0, now=0)))
+        self.assertIn("   └─ dt-train-a1", row)
+        self.assertEqual(head.index("Command"), row.index("sleep 1"))  # Command still lines up
+
+
+class TestJobListTree(ServerBase):
+    def test_dashboard_rows_are_the_tree(self):
+        a = t.add_job(self.db, dict(name="a", cmd="true"))
+        b = t.add_job(self.db, dict(name="b", cmd="true"))
+        c = t.add_job(self.db, dict(name="kiddo", cmd="true"), parents=[a])
+        cache = t.JobList()
+        cache.refresh(self.db, ({}, {}))
+        rows = cache.shown("", True)
+        self.assertEqual([j["id"] for j in rows], [a, c, b])
+        self.assertIs(cache.shown("", True), rows)  # cached between frames
+        self.assertEqual([cache.position(rows, x) for x in (a, b, c)], [0, 2, 1])
+        self.assertEqual([j["id"] for j in cache.shown("kiddo", True)], [c])  # search hits the child alone: a root
 
 
 if __name__ == "__main__":

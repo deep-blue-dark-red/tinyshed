@@ -114,6 +114,7 @@ attempt, pauses excluded) or `wait` (time waiting so far).
 | `-t 12h` | runtime limit per attempt → state `timeout` |
 | `--stall DUR` | killed as `stalled` after DUR without a checkpoint, counted from start; `0` = off (default with `-x`: 2 × the expected time for the last checkpoint's progress, ≥ 10 s) |
 | `--stall-on-log` | log output also counts as a checkpoint (needs `--stall`) |
+| `--after ID[,ID…]` | `held` until all these jobs ended `done`; a parent that fails for good or is cancelled cancels it (and its own dependents). Parents on other hosts are fine; their files are not shared |
 | `-r N` | retries with doubling backoff; `--retry-on error,lost` (default) may add `timeout,oom,stalled` |
 | `--git [PATH]` | run on a snapshot of the repo at PATH (default `.`), see Code and results |
 | `--push SRC[:DEST]` | copy a local file/folder into the job's working directory first (repeatable) |
@@ -131,7 +132,7 @@ Quote CMD as one argument if it contains shell syntax: `-- 'make 2>&1 | tail'`. 
 
 ## States
 
-`pending` (not on a host yet: unplaced, or being staged) → `queued` → `running` (⇄ `paused`) → `done` |
+`held` (`--after`: parents not all done) → `pending` (not on a host yet: unplaced, or being staged) → `queued` → `running` (⇄ `paused`) → `done` |
 `error` | `timeout` | `oom` | `stalled` | `lost` | `cancelled`. `stalled` = no checkpoint within the stall
 limit; `lost` = the watchdog died (e.g. host reboot). A host at capacity runs strictly by priority, so a
 queued job may wait behind a larger one. In `ls`, a waiting job's Time is in brackets: `(5m 00s)`.

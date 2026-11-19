@@ -201,6 +201,7 @@ tshed submit -n NAME [-H HOST] [-p PRIO] [-c CPUS] [-m MEM] [-g GPUS [--vram MEM
 | `-x 2h` | expected runtime: sets the default timeout and stall limit, gives an ETA. See [Progress](#progress-and-stalls) |
 | `-t 12h` | runtime limit per attempt → `timeout` (default 2 × `-x`, else none) |
 | `--stall DUR` · `--stall-on-log` | kill after DUR without a checkpoint → `stalled`; log output counts as one too |
+| `--after ID[,ID…]` | start only once all these jobs (ids, prefixes or names; repeatable) ended `done`. See [Dependencies](#dependencies) |
 | `-r N` · `--retry-on KINDS` · `--retry-delay DUR` | retry up to N times with doubling backoff on `error,lost` (default; add `timeout,oom,stalled` if those are transient for you) |
 | `--git [PATH]` · `--push SRC[:DEST]` · `--pull SRC[:DEST]` · `--pull-on STATES` · `--keep-work` | ship code and files, bring results back. See [Code and results](#code-and-results) |
 | `--trace-lines` | record every bash process's exact line for `where` (~0.1 ms per bash command) |
@@ -235,7 +236,29 @@ main one) and commit. `show` and the dashboard print it, and the dashboard's sea
 transcript (`~/.claude/projects/*/SESSION.jsonl`, `~/.maki/sessions/SESSION.jsonl`) when it is on this
 machine. `tshed ls --mine` / `--owner TEXT` filter the job list. Jobs from before owners show none.
 
-**States.** `pending` (on the server: not placed yet, or its files are being staged) → `queued` →
+### Dependencies
+
+`--after A,B` holds a job on the server (state `held`) until every parent ended `done`; then it is released
+(`pending`, event `released`, hook `OnJobReleased`: `data` has `parents`) and placed or delivered like any
+other job. The server decides because parents may run on different hosts: a held job reaches no host, takes
+no room in dispatch, and is checked each time the server learns a job ended (pull, phone-home, cancel).
+
+- A parent that fails but will be retried is still `queued`: its children keep waiting for the retry.
+- A parent that ends any other way (a failure with no retries left, `cancelled`) cancels its children,
+  and theirs: `show` gives the reason (`parent 77c168f8 ended error`, also `why` in `ls --json`).
+- A parent that already failed is refused at submit; one already `done` releases the job at once.
+- Held jobs can be moved (`edit -H`), re-prioritised and cancelled, not forced.
+- Results do not travel: a child on another host does not see its parent's files. Pull them (`--pull`)
+  and push them on (`--push`), or pin both to one host and use a shared path.
+
+`ls`, `overview` and the dashboard draw the dependencies as a tree in the rows: a child sits under its
+first parent that is listed in the same section (unfinished or finished), `├─ train`, `└─ report`, so a
+running child never sinks among finished jobs. The Name column widens by the deepest prefix in the list, so
+names are never cut (past 6 levels the prefix is cut to `…`). A job with several parents appears once, under
+the first; `show` lists them all (`After:`).
+
+**States.** `held` (on the server, waiting for `--after` parents) → `pending` (on the server: not placed yet,
+or its files are being staged) → `queued` →
 `running` (⇄ `paused`) → `done` | `error` | `timeout` | `oom` | `stalled` | `lost` | `cancelled`.
 `lost` means the job's watchdog died (kill -9, reboot); a retry, if allowed, starts it again.
 
@@ -487,6 +510,7 @@ Capital letters are commands:
 |---|---|
 | `Enter` / `→`, `Esc` / `←` | job detail with a scrollable live log, and back |
 | `N` | new job (same flags as `submit`) |
+| `S` | sub-job: a new job `--after` the selected job, or after every marked one (`X`); type `NAME -- CMD` and any other `submit` flags |
 | `K` `E` `P` | cancel / rerun / priority |
 | `F` `M` | force-start / move to another host (waiting jobs) |
 | `Z` | pause a running job, resume a paused one |
@@ -516,7 +540,7 @@ Put a `hooks.py` in `~/.tinyshed/` on the server (runs when the server learns of
 host (runs when the event happens, even while the server is unreachable). Define any of:
 
 `OnJobQueued` `OnJobStart` `OnJobProgress` `OnJobPaused` `OnJobResumed` `OnJobCompletion` `OnJobError`
-`OnJobTimeout` `OnJobOOM` `OnJobStalled` `OnJobLost` `OnJobCancel` `OnJobAdjusted`, `OnHostDown` `OnHostUp` (server),
+`OnJobTimeout` `OnJobOOM` `OnJobStalled` `OnJobLost` `OnJobCancel` `OnJobAdjusted`, `OnJobReleased` `OnHostDown` `OnHostUp` (server),
 `OnCriticalDisk` (host: `~` or `/tmp` dropped under 2 GB free; `data` maps the low paths to their
 free GB, plus `min_gb`; if the disk is too full to log the event, the host hook still runs with
 `eid` None and the server never hears of it), `OnEvent` (everything).

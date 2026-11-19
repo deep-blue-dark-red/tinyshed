@@ -34,7 +34,8 @@ TERMINAL = ("done", "cancelled") + FAILURES
 HOOKS = {"queued": "OnJobQueued", "start": "OnJobStart", "done": "OnJobCompletion", "error": "OnJobError",
          "timeout": "OnJobTimeout", "oom": "OnJobOOM", "stalled": "OnJobStalled", "lost": "OnJobLost", "cancelled": "OnJobCancel",
          "progress": "OnJobProgress", "paused": "OnJobPaused", "resumed": "OnJobResumed", "host_down": "OnHostDown",
-         "host_up": "OnHostUp", "critical_disk": "OnCriticalDisk", "adjust": "OnJobAdjusted"}
+         "host_up": "OnHostUp", "critical_disk": "OnCriticalDisk", "adjust": "OnJobAdjusted",
+         "released": "OnJobReleased"}
 # job fields that travel server -> host, with defaults
 # stall: None = derived from expect once the job reports a total, 0 = off
 # gpus: GPUs claimed (a share of one below 1, else a whole count); vram_mb: per GPU, 0 = the claimed share of its memory
@@ -2185,7 +2186,7 @@ CREATE TABLE IF NOT EXISTS hosts(name TEXT PRIMARY KEY, dest TEXT, epoch TEXT, c
   seen REAL DEFAULT 0, err TEXT, status TEXT, cpu_score REAL, gpu_score REAL, score_src TEXT);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, host TEXT, prio INT, state TEXT, created REAL,
   sent INT DEFAULT 0, cancel INT DEFAULT 0, eid INT DEFAULT 0, j TEXT, stage TEXT, rev INT DEFAULT 0,
-  tried INT DEFAULT 0, gen INT DEFAULT 0);
+  tried INT DEFAULT 0, gen INT DEFAULT 0, parents TEXT);
 CREATE TABLE IF NOT EXISTS events(host TEXT, eid INT, ts REAL, job TEXT, kind TEXT, data TEXT, PRIMARY KEY(host, eid));
 CREATE INDEX IF NOT EXISTS jobs_host ON jobs(host, sent, cancel, state);  -- per-host sync + caps (state last: NOT IN)
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, prio DESC, created);  -- dispatch + terminal sweeps
@@ -2210,7 +2211,8 @@ def sdb():
     db = connect("server.db", SERVER_SCHEMA)
     have = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
     for col, decl in (("stage", "TEXT"), ("rev", "INT DEFAULT 0"),  # v0.2 servers predate file staging, and revs
-                      ("tried", "INT DEFAULT 0"), ("gen", "INT DEFAULT 0")):  # and delivery tracking
+                      ("tried", "INT DEFAULT 0"), ("gen", "INT DEFAULT 0"),  # and delivery tracking
+                      ("parents", "TEXT")):  # and dependencies
         if col not in have:
             try:
                 db.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (col, decl))
@@ -2307,6 +2309,8 @@ def ingest(db, host, epoch, events):
             db.execute("UPDATE hosts SET cursor=max(cursor,?) WHERE name=?", (max(e["eid"] for e in events), host))
     for ev in new:
         fire(ev)
+    if any(ev["job"] and ev["data"].get("state") in TERMINAL for ev in new):
+        release_held(db)
     return db.execute("SELECT cursor FROM hosts WHERE name=?", (host,)).fetchone()[0]
 
 
@@ -2362,6 +2366,8 @@ def _sync_host(db, name, extra):
             n = db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND host=? AND sent=0 AND state='pending'", (jid, name)).rowcount
         if n:
             fire(dict(host=None, job=jid, kind="cancelled", ts=time.time(), data=dict(id=jid, state="cancelled", final=True)))
+    if gone:
+        release_held(db)
     st = dict(res["status"], skew=res["status"]["now"] - time.time())
     db.execute("UPDATE hosts SET seen=?, err=NULL, status=? WHERE name=?", (time.time(), json.dumps(st), name))
     if h["err"]:
@@ -2464,6 +2470,7 @@ def par(fn, items):
 def sync_all():
     with contextlib.closing(sdb()) as db:
         par(sync_host, [r[0] for r in db.execute("SELECT name FROM hosts").fetchall()])
+        release_held(db)  # also what another (older) process ingested without releasing: held jobs are few
         par(sync_host, dispatch(db))
 
 
@@ -2870,6 +2877,8 @@ def submit_parser(**kw):
     p.add_argument("--stall-on-log", action="store_true", help="log output also counts as a checkpoint (needs --stall)")
     p.add_argument("--trace-lines", action="store_true", help="record each bash process's current line and command, for "
                    "`tshed where` (bash >= 4; costs ~0.1 ms per bash command)")
+    p.add_argument("--after", action="append", default=[], metavar="ID[,ID…]", help="start only once all these jobs (ids, id "
+                   "prefixes or names; repeatable) ended done; if one fails for good or is cancelled, this job is cancelled")
     p.add_argument("-r", "--retries", type=int, default=0)
     p.add_argument("--retry-on", default=SPEC["retry_on"], help="comma list of error,timeout,oom,stalled,lost (default %(default)s)")
     p.add_argument("--retry-delay", type=dur, default=SPEC["retry_delay"], help="first backoff, doubles per attempt")
@@ -2890,9 +2899,10 @@ def submit_parser(**kw):
     return p
 
 
-def add_job(db, spec, host=None, jid=None, staged=None):
+def add_job(db, spec, host=None, jid=None, staged=None, parents=()):
     """Queue a job on the server. spec["stage"] (--git/--push/--pull) travels in its own column: the host never
-    sees it, and a rerun copies it without the previous run's staging/pull state."""
+    sees it, and a rerun copies it without the previous run's staging/pull state. parents: job ids it waits for
+    (all must end done); until then it is `held` here, and no host hears of it."""
     if host and not db.execute("SELECT 1 FROM hosts WHERE name=?", (host,)).fetchone():
         raise Fail("unknown host %r (see: tshed hosts)" % host)
     j = {k: spec.get(k, d) for k, d in SPEC.items()}
@@ -2900,9 +2910,64 @@ def add_job(db, spec, host=None, jid=None, staged=None):
     st = {k: v for k, v in (spec.get("stage") or {}).items() if k not in STAGE_RUNTIME}
     if st and staged:
         st["staged"] = staged
-    db.execute("INSERT INTO jobs(id,host,prio,state,created,j,stage) VALUES(?,?,?,'pending',?,?,?)",
-               (j["id"], host, j["prio"], j["created"], pack(j), json.dumps(st) if st else None))
+    db.execute("INSERT INTO jobs(id,host,prio,state,created,j,stage,parents) VALUES(?,?,?,?,?,?,?,?)",
+               (j["id"], host, j["prio"], "held" if parents else "pending", j["created"], pack(j), json.dumps(st) if st else None,
+                json.dumps(list(parents)) if parents else None))
+    if parents:
+        release_held(db)  # parents that are done already
     return j["id"]
+
+
+def release_held(db):
+    """The completion callback of dependencies, run whenever the server learns jobs ended (ingest, cancel, submit):
+    a held job whose parents all ended done becomes pending (delivered or dispatched like any other, event `released`);
+    one whose parent ended any other way (failed for good, cancelled) or is gone is cancelled, and so on down its tree.
+    Conditional updates: concurrent syncs may all call it, each change happens (and fires) once."""
+    evs = []
+    while True:
+        changed = False
+        for r in db.execute("SELECT id, parents, j, cancel FROM jobs WHERE state='held'").fetchall():
+            parents = json.loads(r["parents"] or "[]")
+            states = {}
+            for pid in parents:
+                row = db.execute("SELECT state FROM jobs WHERE id=?", (pid,)).fetchone()
+                states[pid] = row[0] if row else None
+            bad = next(((pid, st) for pid, st in states.items() if st is None or (st in TERMINAL and st != "done")), None)
+            if bad or r["cancel"]:  # cancel: flagged by a process that predates held jobs
+                why = "cancelled" if not bad else "parent %s %s" % (bad[0], "is gone" if bad[1] is None else "ended " + bad[1])
+                n = db.execute("UPDATE jobs SET state='cancelled', cancel=1, j=? WHERE id=? AND state='held'",
+                               (pack(dict(unpack(r["j"]), why=why)), r["id"])).rowcount
+                if n:
+                    evs.append(dict(host=None, job=r["id"], kind="cancelled", ts=time.time(),
+                                    data=dict(id=r["id"], state="cancelled", final=True, why=why)))
+            elif all(st == "done" for st in states.values()):
+                n = db.execute("UPDATE jobs SET state='pending' WHERE id=? AND state='held'", (r["id"],)).rowcount
+                if n:
+                    evs.append(dict(host=None, job=r["id"], kind="released", ts=time.time(),
+                                    data=dict(id=r["id"], state="pending", parents=parents)))
+            else:
+                continue
+            changed = changed or bool(n)
+        if not changed:  # a cancelled job may doom its own children: go round until nothing moves
+            break
+    for ev in evs:
+        fire(ev)
+    return evs
+
+
+def parent_ids(db, refs):
+    """--after ID[,ID…] (ids, id prefixes or names) -> unique parent ids; refuses parents that can no longer end done."""
+    out = []
+    for ref in (x.strip() for arg in refs for x in arg.split(",")):
+        if not ref:
+            continue
+        pid = resolve(db, ref)
+        st = db.execute("SELECT state FROM jobs WHERE id=?", (pid,)).fetchone()[0]
+        if st in TERMINAL and st != "done":
+            raise Fail("--after %s: %s already ended %s, so this job could never run" % (ref, pid, st))
+        if pid not in out:
+            out.append(pid)
+    return out
 
 
 def stage_spec(a, jid):
@@ -3012,6 +3077,15 @@ def job_origin(j):
         return {}
 
 
+def deps_segs(j):
+    """'After: ID ID' (the parents a job waits for, or waited for) and why it was cancelled for them; [] without."""
+    if not j.get("parents"):
+        return []
+    segs = [("", "After: "), (BOLD_CYAN, " ".join(j["parents"])),
+            (DIM, "   (starts once all ended done)" if j["state"] == "held" else "")]
+    return segs + ([("", "   "), (BOLD_RED, j["why"])] if j.get("why") else [])
+
+
 def owner_segs(j):
     """'Owner: ID  (branch B, worktree W)' for show and the detail view; nothing for jobs from before owners."""
     if not j.get("owner"):
@@ -3036,6 +3110,7 @@ def submit(db, argv, stage_now=False):
         raise Fail("--vram needs --gpus")
     if a.gpus:
         check_gpus(db, a.host, a.gpus)
+    parents = parent_ids(db, getattr(a, "after", None) or [])
     jid = uuid.uuid4().hex[:8]
     owner, origin = owner_origin(explicit=getattr(a, "owner", None))
     st, cwd = stage_spec(a, jid)
@@ -3055,7 +3130,7 @@ def submit(db, argv, stage_now=False):
         except Exception as e:
             raise Fail("staging on %s failed, job not queued: %s" % (a.host, e))
         staged = a.host
-    return add_job(db, spec, a.host, jid, staged)
+    return add_job(db, spec, a.host, jid, staged, parents)
 
 
 def owners(db, part):
@@ -3109,9 +3184,10 @@ def owner_cmd(db, part, as_json):
 def cancel(db, jid):
     with tx(db):
         db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (jid,))
-        n = db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND sent=0 AND tried=0 AND state='pending'", (jid,)).rowcount
+        n = db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND sent=0 AND tried=0 AND state IN ('pending','held')", (jid,)).rowcount
     if n:  # never left the server (one that may have reached a host is cancelled there, at the next sync)
         fire(dict(host=None, job=jid, kind="cancelled", ts=time.time(), data=dict(id=jid, state="cancelled", final=True)))
+        release_held(db)  # its dependents go with it
 
 
 def set_prio(db, jid, prio):
@@ -3125,7 +3201,7 @@ def set_prio(db, jid, prio):
 
 def waiting_job(db, jid, what):
     r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-    if r["state"] not in ("pending", "queued"):
+    if r["state"] not in ("held", "pending", "queued"):
         raise Fail("%s is %s: only waiting jobs can be %s" % (jid, r["state"], what))
     return r
 
@@ -3161,7 +3237,8 @@ def move_job(db, jid, host):
             cond = "sent=0 AND tried=0"
         # eid=0: event ids are per host; the old host's late events no longer match (ingest checks the host).
         # gen+1: a new assignment, which the old host's tombstone for the old one does not block (moving back)
-        if db.execute("UPDATE jobs SET host=?, sent=0, tried=0, gen=gen+1, state='pending', eid=0, cancel=0 "
+        if db.execute("UPDATE jobs SET host=?, sent=0, tried=0, gen=gen+1, eid=0, cancel=0, "
+                      "state=CASE WHEN state='held' THEN 'held' ELSE 'pending' END "
                       "WHERE id=? AND host IS ? AND gen=? AND %s" % cond, (host, jid, r["host"], r["gen"])).rowcount:
             return
         r = waiting_job(db, jid, "moved")  # a sync or another move got in between: look again
@@ -3172,6 +3249,9 @@ def force_job(db, jid):
     """Start a waiting job now: it skips the queue order and takes cores even if they are busy.
     A host-less job goes to the live host with the most spare cores. Returns the job's state on its host."""
     r = waiting_job(db, jid, "forced")
+    if r["state"] == "held":
+        raise Fail("%s waits for its parents (%s); it cannot be forced before they are done"
+                   % (jid, " ".join(json.loads(r["parents"] or "[]"))))
     host = r["host"]
     if not host:
         caps, g = host_caps(db), unpack(r["j"]).get("gpus") or 0
@@ -3694,7 +3774,7 @@ def apply_theme(name=None, paint_bg=False):
             if role == "sel" and pal["HILITE"] not in ("", "\x1b[7m"):
                 pal["HILITE"] = "\x1b[%s;1m" % sgr_color(hexc, bg=True)
     globals().update(pal)
-    STATE_STYLE = dict(running=(GREEN, "▶"), queued=(YELLOW, "◌"), pending=(CYAN, "◌"), done=(GREEN, "✓"),
+    STATE_STYLE = dict(running=(GREEN, "▶"), queued=(YELLOW, "◌"), pending=(CYAN, "◌"), held=(CYAN, "◇"), done=(GREEN, "✓"),
                        cancelled=(MAGENTA, "■"), moved=(CYAN, "→"), paused=(YELLOW, "‖"))  # every failure: (BOLD_RED, "●")
 
 
@@ -3866,7 +3946,13 @@ def host_head(gpu_w=3):
     return "%-12s  %-7s %5s %5s  %7s  %10s  %9s  %11s  %-*s %4s %4s  %6s  %6s  %s" % (
         "Host", "State", "Load", "CPU%", "Cores", "Mem free", "Used/Res", "Disk free", gpu_w, "GPU", "Run", "Que", "Seen", "Freq", "Notes")
 
-JOB_HEAD = "%-11s %3s %4s %4s  %-12s  %-8s  %9s  %9s  %5s  %4s  %11s  %-16s  %s" % ("State", "CPU", "GPU", "Prio", "Host", "ID", "Time", "Progress", "Try", "CPU%", "Mem", "Name", "Command")
+def job_head(tree_w=0):
+    """The jobs table's header; tree_w: the widest tree prefix in the list (tree_order), which widens Name."""
+    return "%-11s %3s %4s %4s  %-12s  %-8s  %9s  %9s  %5s  %4s  %11s  %-*s  %s" % (
+        "State", "CPU", "GPU", "Prio", "Host", "ID", "Time", "Progress", "Try", "CPU%", "Mem", NAME_MAX + tree_w, "Name", "Command")
+
+
+JOB_HEAD = job_head()
 
 
 def styled(segments, width, base=""):
@@ -3951,7 +4037,7 @@ def job_row(r, blob):
     """A server jobs row as the tables use it: the job's payload plus the row's own columns."""
     j = dict(blob)
     j.update(id=r["id"], host=r["host"], state=r["state"], prio=r["prio"], sent=r["sent"], cancel=r["cancel"],
-             stage=json.loads(r["stage"]) if r["stage"] else None)
+             stage=json.loads(r["stage"]) if r["stage"] else None, parents=json.loads(r["parents"]) if r["parents"] else [])
     return j
 
 
@@ -3987,6 +4073,49 @@ def job_rank(j):
     return (0 if j["state"] in ("running", "paused") else 1, -j["prio"], j["created"], j["id"])
 
 
+TREE_DEPTH = 6  # levels of tree prefix drawn before a deep chain is cut to "…"
+
+
+def tree_order(jobs):
+    """Lay out dependencies as a tree in the rows: each job with parents moves right under its first parent in the list
+    that is in the same section (both unfinished or both finished: a running child never sinks among finished jobs), its
+    siblings in the list's own order. Sets j["tree"] (the '├─ ' / '└─ ' prefix, '' for a root) and j["tree_w"] (the widest
+    prefix in the list: Name widens by it, so names are never cut) on every job; returns the new order. A job whose
+    parents are not in the list (finished and hidden, filtered out) stays where it was."""
+    if not any(j.get("parents") for j in jobs):
+        for j in jobs:
+            j["tree"], j["tree_w"] = "", 0
+        return jobs
+    ids = {j["id"]: j for j in jobs}
+    fin = lambda j: j["state"] in TERMINAL
+    kids, attached = {}, set()
+    for j in jobs:
+        p = next((p for p in j.get("parents") or () if p in ids and p != j["id"] and fin(ids[p]) == fin(j)), None)
+        if p:
+            kids.setdefault(p, []).append(j)
+            attached.add(j["id"])
+    out = []
+    for root in jobs:
+        if root["id"] in attached:
+            continue
+        stack = [(root, "", True, 0)]  # iterative: a 1000-step pipeline must not hit the recursion limit
+        while stack:
+            j, prefix, last, depth = stack.pop()  # prefix: one '│  ' or '   ' per ancestor below the root
+            cap = 3 * (TREE_DEPTH - 1)  # ancestors' part: with '└─ ' and 4 letters of name it fits NAME_MAX
+            if len(prefix) > cap:  # deep chains: keep the last levels, say the rest was cut
+                prefix = "…" + prefix[1 - cap:]
+            j["tree"] = prefix + ("└─ " if last else "├─ ") if depth else ""
+            out.append(j)
+            cs = kids.get(j["id"], [])
+            sub = prefix + ("   " if last else "│  ") if depth else ""
+            for i in range(len(cs) - 1, -1, -1):  # reversed onto the stack: popped in list order
+                stack.append((cs[i], sub, i == len(cs) - 1, depth + 1))
+    w = max(len(j["tree"]) for j in out)
+    for j in out:
+        j["tree_w"] = w
+    return out
+
+
 def load_jobs(db, hosts):
     clocks = host_clocks(hosts)
     return sorted((job_times(job_row(r, _blob(r)), clocks) for r in db.execute("SELECT * FROM jobs")), key=job_rank)
@@ -3999,7 +4128,7 @@ class JobList:
     BULK = 256  # changed rows at which re-sorting everything beats moving each row
 
     def __init__(self):
-        self.rev, self.by_id, self.counts = -1, {}, {}
+        self.rev, self.by_id, self.counts, self.tree = -1, {}, {}, None
         self.keys, self.jobs, self.texts = [], [], []  # aligned: rank, job, lowercase search text
         self.found = None  # the last search: dict(rev, query, hide, pairs, matches, at)
 
@@ -4043,6 +4172,17 @@ class JobList:
         return False
 
     def shown(self, query, hide):
+        """shown_flat() laid out as a dependency tree (tree_order), recomputed only when rows, query or hide changed."""
+        t = self.tree
+        if t and t["rev"] == self.rev and t["query"] == query and t["hide"] == hide:  # the same rows, so the same tree
+            return t["out"]
+        rows = self.shown_flat(query, hide)
+        out = tree_order(rows)
+        self.tree = dict(rev=self.rev, query=query, hide=hide, out=out,
+                         at=None if out is rows else {x["id"]: n for n, x in enumerate(out)})
+        return out
+
+    def shown_flat(self, query, hide):
         """The rows the table lists: all, or the unfinished ones (a prefix: they rank first), filtered by every
         word of query. A search that only grows filters the previous matches."""
         n = bisect.bisect_left(self.keys, (2,)) if hide else len(self.jobs)
@@ -4067,6 +4207,9 @@ class JobList:
         j = self.by_id.get(jid)
         if j is None:
             return None
+        t = self.tree
+        if t and t["out"] is shown and t["at"] is not None:  # rows reordered into a tree: rank no longer says where
+            return t["at"].get(jid)
         i = bisect.bisect_left(self.keys, job_rank(j))  # unfiltered and unfinished-only lists share this order
         if i < len(shown) and shown[i] is j:
             return i
@@ -4204,12 +4347,21 @@ def job_segs(j):
             ("", "  %-8s  %9s  " % (j["id"], "(%s)" % fmt_dur(j["t"]) if j.get("waiting") else fmt_dur(j["t"]))), progress_seg(j), ("", "  "), (DIM, "%5s" % ("%d/%d" % (j.get("attempt") or 0, (j.get("retries") or 0) + 1))),
             (BOLD_RED if pct is not None and pct > 105 else "", "  %4s" % ("-" if pct is None else "%d%%" % round(pct))),
             (BOLD_RED if over else "", "  %11s" % fmt_mem(used, mem)),
-            ("", "  "), ("", "%-16s" % clean(j.get("name") or "-")[:NAME_MAX]), ("", "  " + clean(j["cmd"]))]
-    if j["state"] in TERMINAL and j["state"] != "done":
+            ("", "  "), *name_segs(j), ("", "  " + clean(j["cmd"]))]
+    if j["state"] == "queued":
+        segs = [(DIM, t) for _, t in segs]
+    elif j["state"] in TERMINAL and j["state"] != "done":
         segs = segs[:1] + [(DIM, t) for _, t in segs[1:]]
     elif j["state"] == "done":
         segs = [(DIM, t) for _, t in segs]
     return segs
+
+
+def name_segs(j):
+    """The Name column: the dependency tree's prefix (tree_order), then the whole name; the column is as wide as
+    the widest prefix in the list plus NAME_MAX, so every row lines up."""
+    tree = j.get("tree") or ""
+    return [(DIM, tree), ("", "%-*s" % (NAME_MAX + (j.get("tree_w") or 0) - len(tree), clean(j.get("name") or "-")[:NAME_MAX]))]
 
 
 def progress_seg(j):
@@ -4292,6 +4444,8 @@ def show(j, log):
         out(progress_segs(j))
     if stage_segs(j):
         out(stage_segs(j))
+    if deps_segs(j):
+        out(deps_segs(j))
     if owner_segs(j):
         out(owner_segs(j))
     out([("", "Cmd: "), (BOLD, j["cmd"])])
@@ -4504,6 +4658,8 @@ def tui(interval):
                     (YELLOW if counts.get("queued") else DIM, "%d queued" % counts.get("queued", 0))]
             if counts.get("pending"):
                 segs += [("", "   "), (CYAN, "%d pending" % counts["pending"])]
+            if counts.get("held"):
+                segs += [("", "   "), (CYAN, "%d held" % counts["held"])]
             if failed:
                 segs += [("", "   "), (BOLD_RED, "%d failed" % failed)]
             segs += [("", "   "), (GREEN if up == len(hosts) and hosts else BOLD_RED, "%d/%d hosts up" % (up, len(hosts))),
@@ -4520,7 +4676,7 @@ def tui(interval):
             L.append(DIM + "  (+%d more hosts)" % (len(hosts) - len(shown)) + RESET)
         L.append("")
         # 3. jobs
-        L.extend(table_head("  " + JOB_HEAD, W))
+        L.extend(table_head("  " + job_head(jobs[0].get("tree_w") or 0 if jobs else 0), W))
         room = max(1, H - len(L) - 3)
         st["top"] = max(0, min(st["top"], st["sel"], len(jobs) - room))
         if st["sel"] >= st["top"] + room:
@@ -4541,7 +4697,8 @@ def tui(interval):
         n = len(st["marks"])
         L.append(help_line(([("E", "rerun %d marked" % n), ("K", "cancel"), ("P", "prio"), ("Z", "pause/resume"), ("Y", "copy %d commands" % n),
                              ("X", "mark"), ("^A", "mark shown"), ("U", "unmark all")]
-                            if n else [("X", "mark"), ("Y", "copy cmd"), ("Z", "pause/resume")]) + [("Enter/→", "detail"), ("W", "where"), ("N", "new"), ("K", "cancel"), ("E", "rerun"), ("P", "prio"), ("F", "force"), ("M", "move"),
+                            if n else [("X", "mark"), ("Y", "copy cmd"), ("Z", "pause/resume")]) + [("Enter/→", "detail"), ("W", "where"), ("N", "new"),
+                            ("S", "sub-job of %d marked" % n if n else "sub-job"), ("K", "cancel"), ("E", "rerun"), ("P", "prio"), ("F", "force"), ("M", "move"),
                             ("A", "attach"), ("O", "shell"), ("H", "show done" if st["hide"] else "hide done"), ("C", "config"),
                             ("T", "theme"), ("B/D", "contrast"), ("R", "refresh"), ("Esc", "exit")], W))
         age = "syncing…" if st["syncing"] and not st["synced"] else "synced %s ago" % fmt_dur(time.time() - st["synced"]) if st["synced"] else "not synced yet"
@@ -4556,6 +4713,7 @@ def tui(interval):
                                                          (DIM, "(%s on the host)" % ("~/.tinyshed/logs/%s.log" % j["id"]))], W),
              styled(meta_segs(j), W), *([styled(progress_segs(j), W)] if progress_segs(j) else []),
              *([styled(stage_segs(j), W)] if stage_segs(j) else []),
+             *([styled(deps_segs(j), W)] if deps_segs(j) else []),
              *([styled(owner_segs(j), W)] if owner_segs(j) else []),
              styled([("", "Cmd: "), (BOLD, clean(j["cmd"]))], W), "─" * W]
         text = logs[j["id"]][1] if j["id"] in logs else (j.get("tail") or "")  # the event's tail until fetched
@@ -4720,6 +4878,18 @@ def tui(interval):
                         say("Submit failed: %s" % (e if str(e) not in ("", "2") else "bad arguments"), BOLD_RED)
                     wake.set()
                 st["prompt"] = ("New job:", "", new)
+            elif key == "S" and (st["marks"] or cur):  # a sub-job: waits for the selected job, or for every marked one
+                parents = sorted(st["marks"]) if st["marks"] else [cur["id"]]
+
+                def sub_job(text, parents=parents):
+                    try:
+                        jid = submit(db, ["--after", ",".join(parents)] + shlex.split(text))
+                        say("Submitted %s after %s" % (jid, " ".join(parents)), GREEN)
+                        st["marks"] = set()
+                    except (SystemExit, Exception) as e:
+                        say("Submit failed: %s" % (e if str(e) not in ("", "2") else "bad arguments"), BOLD_RED)
+                    wake.set()
+                st["prompt"] = ("New job after %s:" % (" ".join(parents) if len(parents) <= 3 else "%d marked jobs" % len(parents)), "-n ", sub_job)
             elif key == "K" and st["marks"]:
                 live = [j["id"] for j in everything if j["id"] in st["marks"] and j["state"] not in TERMINAL]
 
@@ -4818,7 +4988,7 @@ def tui(interval):
                         say("Forcing %s…" % jid, YELLOW)
                         background(lambda tdb: say("%s: %s" % (jid, "; ".join(edit_job(tdb, jid, force=True))), GREEN))
                 st["prompt"] = ("Force-start %s now, ahead of the queue (even on busy cores)? [y/N]:" % cur["id"], "", force)
-            elif key == "M" and cur and cur["state"] in ("pending", "queued"):
+            elif key == "M" and cur and cur["state"] in ("held", "pending", "queued"):
                 def move(text, jid=cur["id"]):
                     text = text.strip()
                     if text:
@@ -4867,7 +5037,7 @@ def overview(db, n=30, show_all=False):
     n = max(1, n)
     sync_all()
     hosts = load_hosts(db)
-    jobs = [j for j in load_jobs(db, hosts) if show_all or j["state"] not in TERMINAL]
+    jobs = tree_order([j for j in load_jobs(db, hosts) if show_all or j["state"] not in TERMINAL])
     width = shutil.get_terminal_size().columns - 1 if colors() else 10 ** 6
     if hosts:
         gw = gpu_width(hosts[:n - 1])
@@ -4878,7 +5048,7 @@ def overview(db, n=30, show_all=False):
         print("no hosts yet: tshed install NAME=DEST ...")
     print(paint("---LS", DIM))
     if jobs:
-        print(paint(JOB_HEAD, BOLD))
+        print(paint(job_head(jobs[0].get("tree_w") or 0), BOLD))
         for j in jobs[:n - 1]:
             print(styled(job_segs(j), width)) if colors() else out(job_segs(j))
     else:
@@ -5273,7 +5443,10 @@ def main():
         sync_all()
         r = db.execute("SELECT host, state FROM jobs WHERE id=?", (jid,)).fetchone()
         print(jid, r["state"], r["host"] or "(any)")
-        if r["state"] == "pending":
+        if r["state"] == "held":
+            print("note: held until %s ended done" % " ".join(json.loads(db.execute("SELECT parents FROM jobs WHERE id=?", (jid,)).fetchone()[0])),
+                  file=sys.stderr)
+        elif r["state"] == "pending":
             print("note: " + ("host %s is unreachable; the job is delivered on reconnect" % r["host"] if r["host"] else
                               "waiting for a host with enough idle cores; the next sync places it (tshed wait/ls, serve or the dashboard)"), file=sys.stderr)
     elif a.op == "ls":
@@ -5283,7 +5456,7 @@ def main():
                 and (not a.owner or a.owner in (j.get("owner") or "")) and (not mine or j.get("owner") == mine)]
         if a.json:
             keys = ("id", "name", "host", "state", "prio", "attempt", "rc", "cmd", "created", "started", "ended", "peak_mb",
-                    "cpus", "mem_mb", "gpus", "vram_mb", "adjust", "cores", "gpu", "mem_claim", "cpu_pct", "rss_mb", "timeout", "expect", "stall", "progress", "beat", "paused_s", "stage", "owner")
+                    "cpus", "mem_mb", "gpus", "vram_mb", "adjust", "cores", "gpu", "mem_claim", "cpu_pct", "rss_mb", "timeout", "expect", "stall", "progress", "beat", "paused_s", "stage", "owner", "parents", "why")
             for j in jobs:
                 f, left = job_progress(j)
                 print(json.dumps(dict({k: j.get(k) for k in keys}, done=f, eta=left, **{"wait" if j.get("waiting") else "ran": round(j["t"], 1)})))
@@ -5291,7 +5464,8 @@ def main():
             print("no jobs" if a.all else "no active jobs (ls -a shows finished ones)", file=sys.stderr)
         else:
             width = shutil.get_terminal_size().columns - 1 if colors() else 10 ** 6
-            print(paint(JOB_HEAD, BOLD))
+            jobs = tree_order(jobs)
+            print(paint(job_head(jobs[0]["tree_w"]), BOLD))
             for j in jobs:
                 print(styled(job_segs(j), width)) if colors() else out(job_segs(j))
     elif a.op == "show":

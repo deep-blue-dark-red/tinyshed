@@ -203,6 +203,27 @@ After the pull the job's work dir on the host is deleted (`--keep-work` keeps it
 you want to keep. The code is never lost: `tshed checkout sweep --diff` shows the changes it ran with,
 `tshed checkout sweep` rebuilds the whole tree. Details: README, Files.
 
+### Pipelines: --after
+
+A job can wait for others to finish first:
+
+```sh
+tshed submit -n prep  -H gpu1 -- ./prepare.sh
+tshed submit -n train -H gpu2 --after prep -- ./train.sh        # → held until prep is done
+tshed submit -n report --after train,eval -- ./report.sh        # waits for both
+```
+
+It starts only once every parent ended `done`; if a parent fails for good or is cancelled, the job
+is cancelled too (and so are the jobs waiting on it). `tshed ls` shows the pipeline as a tree:
+
+```
+▶ running   …  prep
+◇ held      …  └─ train
+◇ held      …     └─ report
+```
+
+Files don't follow the tree across hosts: `--pull` the parent's results and `--push` them into the child.
+
 ## 4. Let the server pick the host
 
 Leave out `-H` and the job waits on the server until some host has enough idle cores:
@@ -232,6 +253,7 @@ Arrow keys or the mouse wheel move, a click selects (click again to open), typin
 |---|---|
 | `Enter` / `→` | job detail with a scrollable, live log (`Esc` / `←` back) |
 | `N` | new job (same flags as `submit`) |
+| `S` | sub-job: a new job `--after` the selected job, or after every marked one (`X`); type `NAME -- CMD` and any other `submit` flags |
 | `K` / `E` / `P` | cancel / rerun / change priority |
 | `F` / `M` | force-start now / move to another host (waiting jobs) |
 | `T` | next color theme (saved; `tshed theme` lists them) |
@@ -288,7 +310,7 @@ def OnHostDown(ev):
 ```
 
 Available: `OnJobQueued OnJobStart OnJobCompletion OnJobError OnJobTimeout OnJobOOM OnJobStalled OnJobLost
-OnJobCancel OnJobProgress OnJobPaused OnJobResumed OnJobAdjusted OnHostDown OnHostUp OnCriticalDisk OnEvent`. Anything a hook prints, and any traceback, lands in
+OnJobCancel OnJobProgress OnJobPaused OnJobResumed OnJobAdjusted OnJobReleased OnHostDown OnHostUp OnCriticalDisk OnEvent`. Anything a hook prints, and any traceback, lands in
 `~/.tinyshed/hooks.log`. The same file on a *host* runs there, at the moment the event happens, even
 when the server is unreachable. Server hooks run when the server learns of the event — so something
 must be listening: `tshed serve`, the TUI, or phone-home.

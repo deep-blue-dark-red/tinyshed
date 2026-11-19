@@ -223,7 +223,9 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, prio DESC, created);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, job TEXT, kind TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS withdrawn(id TEXT PRIMARY KEY, gen INT);
 """
+GEN_FINAL = 1 << 62  # a withdrawn generation that no submit can outbid: the job was cancelled before it got here
 
 
 def hdb():
@@ -598,7 +600,7 @@ def events_after(db, after, limit=500):
 def session_usage(sids, swap=False):
     """{sid: [RSS MB, CPU seconds]} summed over every process whose session id is in sids (shared
     pages counted per process). Linux CPU includes reaped children (cutime/cstime); macOS sees only
-    live processes and groups by process group (== session leader pid for our jobs).
+    live processes.
     swap: also [..., swapped-out MB] (Linux VmSwap; 0 elsewhere): memory the job holds that RSS misses."""
     sids = {str(s) for s in sids}
     out = {s: [0, 0.0, 0] for s in sids}
@@ -622,12 +624,18 @@ def session_usage(sids, swap=False):
                 except (OSError, IndexError, ValueError):
                     pass
         return {k: [int(v[0]) >> 20, v[1]] + ([int(v[2]) >> 20] if swap else []) for k, v in out.items()}
-    try:  # macOS / BSD: fall back to the process group
-        ps = subprocess.run(["ps", "-axo", "pgid=,rss=,time="], capture_output=True, text=True, timeout=10).stdout
+    try:  # macOS / BSD: ps has no session column; getsid() per process
+        ps = subprocess.run(["ps", "-axo", "pid=,rss=,time="], capture_output=True, text=True, timeout=10).stdout
         for line in ps.splitlines():
             p = line.split()
-            if len(p) >= 3 and p[0] in sids:
-                u = out[p[0]]
+            if len(p) < 3:
+                continue
+            try:
+                sid = str(os.getsid(int(p[0])))
+            except (OSError, ValueError):
+                continue
+            if sid in sids:
+                u = out[sid]
                 u[0] += int(p[1])
                 d, _, hms = p[2].rpartition("-")  # [[dd-]hh:]mm:ss.ss
                 secs = 0.0
@@ -682,15 +690,67 @@ def job_usage(db):
     return jobs, sum(v[1] for v in jobs.values()), reserved
 
 
+def proc_sessions():
+    """[(pid, session id)] of every live (not zombie) process we can see. A job is its session: the watchdog starts
+    it with setsid, and job control (`set -m`, `cmd &` in an interactive shell) only makes new process groups inside
+    it, so the session, not the process group, is what accounting, pause/resume and kills agree on."""
+    out = []
+    if os.path.isdir("/proc/self"):
+        for pid in os.listdir("/proc"):
+            if pid.isdigit():
+                with contextlib.suppress(OSError, IndexError):
+                    with open("/proc/%s/stat" % pid) as f:
+                        fields = f.read().rsplit(")", 1)[1].split()  # [0]=state [3]=session
+                    if fields[0] != "Z":
+                        out.append((int(pid), int(fields[3])))
+        return out
+    try:  # macOS / BSD: ps has no session id column, getsid() does
+        ps = subprocess.run(["ps", "-axo", "pid=,stat="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in ps.splitlines():
+        p = line.split()
+        if len(p) >= 2 and not p[1].startswith("Z"):
+            with contextlib.suppress(OSError, ValueError):
+                out.append((int(p[0]), os.getsid(int(p[0]))))
+    return out
+
+
+def session_pids(sid):
+    return [pid for pid, s in proc_sessions() if s == sid]
+
+
+def signal_session(sid, sig):
+    """Send sig to every process of a job's session (each process group in it too). Returns how many it reached."""
+    n = 0
+    with contextlib.suppress(OSError):  # the leader's group first: the common case, and race-free for it
+        os.killpg(sid, sig)  # not counted: a zombie leader (not yet reaped) still takes signals
+    for pid in session_pids(sid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, sig)
+            n += 1
+    return n
+
+
+def kill_session(sid, tries=50):
+    """SIGKILL the whole session until nothing of it is left (a process may fork while we look). True if it is gone."""
+    for _ in range(tries):
+        if not signal_session(sid, signal.SIGKILL):
+            return True
+        time.sleep(0.02)
+    return not session_pids(sid)
+
+
 def kill_group(p, grace=10):
-    try:
-        os.killpg(p.pid, signal.SIGTERM)
-        os.killpg(p.pid, signal.SIGCONT)  # a paused job handles TERM only once it runs again
+    """TERM (then KILL after grace) every process of the job's session, not just its first process group."""
+    signal_session(p.pid, signal.SIGTERM)
+    signal_session(p.pid, signal.SIGCONT)  # a paused job handles TERM only once it runs again
+    end = time.monotonic() + grace
+    with contextlib.suppress(subprocess.TimeoutExpired):
         p.wait(timeout=grace)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    with contextlib.suppress(OSError):
-        os.killpg(p.pid, signal.SIGKILL)
+    while time.monotonic() < end and session_pids(p.pid):  # the leader is gone, others may still be exiting
+        time.sleep(0.1)
+    kill_session(p.pid)
     p.wait()
 
 
@@ -845,8 +905,7 @@ def run_job(jid):
                     kind = "cancelled"
                 elif r["state"] == "running":  # resumed: the agent assigned cores
                     repin(p.pid, r["cores"])
-                    with contextlib.suppress(OSError):
-                        os.killpg(p.pid, signal.SIGCONT)
+                    signal_session(p.pid, signal.SIGCONT)
                     d = time.monotonic() - paused_at
                     deadline, beat, paused_at = deadline and deadline + d, beat + d, None
                     log.write(("=== tshed: resumed after %.0fs, cores=%s %s ===\n" % (d, r["cores"], time.strftime("%F %T"))).encode())
@@ -864,8 +923,7 @@ def run_job(jid):
             elif r["cancel"]:
                 kind = "cancelled"
             elif r["pause"]:  # stop the whole group and give the cores back to the scheduler
-                with contextlib.suppress(OSError):
-                    os.killpg(p.pid, signal.SIGSTOP)
+                signal_session(p.pid, signal.SIGSTOP)
                 paused_at = time.monotonic()
                 transition(db, jid, "paused", state="paused", cores=None, paused_at=time.time())
                 log.write(("=== tshed: paused %s ===\n" % time.strftime("%F %T")).encode())
@@ -876,8 +934,7 @@ def run_job(jid):
         kill_group(p)
     else:
         kind = "done" if p.returncode == 0 else "error"
-        with contextlib.suppress(OSError):  # no stragglers outlive the job
-            os.killpg(p.pid, signal.SIGKILL)
+        kill_session(p.pid)  # no stragglers outlive the job, whatever process group they moved to
     poll()
     if line != saved:  # the final event carries the last checkpoint
         record()
@@ -925,7 +982,7 @@ def reconcile(db):
             try:  # kill the orphaned job, but only if the pid provably still is our job (linux)
                 with open("/proc/%d/environ" % j["pid"], "rb") as e:
                     if ("TINYSHED_JOB=" + j["id"]).encode() in e.read().split(b"\0"):
-                        os.killpg(j["pid"], signal.SIGKILL)
+                        kill_session(j["pid"])
             except (OSError, TypeError):
                 pass
             finish(db, j["id"], "lost", tail=log_tail(j["id"]))
@@ -1554,6 +1611,9 @@ def status(db, cfg):
         c = claims.get(g["index"], [0.0, 0])
         g.update(claimed=round(c[0], 4), vram_claimed=c[1])
     queued = db.execute("SELECT coalesce(sum(cpus),0), coalesce(sum(mem_mb),0), coalesce(sum(gpus),0) FROM jobs WHERE state='queued'").fetchone()
+    # in the order schedule() takes them, so the server can replay the per-GPU fit (a sum of shares is not a placement)
+    queued_gpu = [[r[0], r[1]] for r in db.execute("SELECT gpus, vram_mb FROM jobs WHERE state='queued' AND gpus>0 AND cancel=0 "
+                                                     "ORDER BY force DESC, prio DESC, created, id")]
     return dict(now=time.time(), version=VERSION, ncpu=os.cpu_count(), cores=len(cores), free=len(cores) - len(used_cores(db)),
                 load=os.getloadavg()[0], cpu_pct=pct, cpu_ghz=round(ghz, 2) if ghz is not None else None,
                 mem_total_mb=mem_total, mem_avail_mb=mem_avail,
@@ -1561,7 +1621,7 @@ def status(db, cfg):
                 power_w=round(sum(power.values()), 1) if power else None, power_parts=power, warnings=warn,
                 disk_free_gb=round(shutil.disk_usage(HOME).free / 2 ** 30, 1), disk_free=dfree, gpus=gpus, agent=agent_alive(),
                 counts={r[0]: r[1] for r in db.execute("SELECT state, count(*) FROM jobs GROUP BY state")},
-                queued_cpus=queued[0], queued_mem_mb=queued[1], queued_gpus=queued[2],
+                queued_cpus=queued[0], queued_mem_mb=queued[1], queued_gpus=queued[2], queued_gpu=queued_gpu,
                 mem_cap_mb=host_mem_mb(cfg), mem_claimed_mb=mem_claimed(db), topology=topology_summary(cfg),
                 gpu_claimable=sorted(gpu_inventory(cfg)))
 
@@ -1837,6 +1897,9 @@ def rpc(req):
     db, cfg = hdb(), load_cfg()
     out = dict(ok=True, host=cfg.get("name"), epoch=meta(db, "epoch"))
     for j in req.get("submit", []):
+        w = db.execute("SELECT gen FROM withdrawn WHERE id=?", (j["id"],)).fetchone()
+        if w and j.get("gen", 0) <= w[0]:  # a late copy of an assignment already withdrawn (or cancelled): never revive it
+            continue
         row = {k: j.get(k, d) for k, d in SPEC.items()}
         env = j.get("env") or {}
         row.update(id=j["id"], state="queued", created=j.get("created") or time.time(),
@@ -1852,12 +1915,15 @@ def rpc(req):
             fire(ev)
     for jid in req.get("cancel", []):
         with tx(db):  # queued jobs die here; running ones are killed by their watchdog, which polls the flag
-            db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (jid,))
+            if not db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (jid,)).rowcount:  # not here (yet): a late submit must not start it
+                db.execute("INSERT OR REPLACE INTO withdrawn VALUES(?,?)", (jid, GEN_FINAL))
             n = db.execute("UPDATE jobs SET state='cancelled', ended=? WHERE id=? AND state='queued'", (time.time(), jid)).rowcount
             ev = emit(db, jid, "cancelled", dict(final=True)) if n else None
         if ev:
             compress_log(jid)
             fire(ev)
+    if "cancel" in req:
+        out["cancelled"] = {jid: state_of(db, jid) for jid in req["cancel"]}
     # pause on a paused job waiting for cores cancels its pending resume
     for op, flag, states in (("pause", 1, ("running", "paused")), ("resume", 0, ("paused", "running"))):
         if op in req:  # a flag the watchdog (pause) or the scheduler (resume) acts on within ~2s
@@ -1875,8 +1941,12 @@ def rpc(req):
                 fire(ev)
         out["forced"] = {jid: state_of(db, jid) for jid in req["force"]}
     if "withdraw" in req:  # give a queued job up so the server can move it to another host
+        gens = req.get("withdraw_gen")  # servers that number assignments: remember the withdrawn one, here or not
         for jid in req["withdraw"]:
             with tx(db):
+                if gens is not None:
+                    db.execute("INSERT INTO withdrawn VALUES(?,?) ON CONFLICT(id) DO UPDATE SET gen=max(gen, excluded.gen)",
+                               (jid, int(gens.get(jid, 0))))
                 n = db.execute("UPDATE jobs SET state='moved', ended=? WHERE id=? AND state='queued'", (time.time(), jid)).rowcount
                 ev = emit(db, jid, "moved", dict(final=True)) if n else None
             if ev:
@@ -2023,14 +2093,25 @@ def setup(a):
 def teardown(a):
     """Undo setup. Data is kept unless --purge; never touches a host that still has work unless --force."""
     db = hdb()
-    n = db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]
-    running = db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0]
-    if running and a.purge:
-        raise Fail("%d jobs are still running here; cancel them before --purge" % running)
-    if n and not a.force:
-        raise Fail("%d unfinished jobs on this host; cancel them, or use --force (running jobs finish, queued ones stay stored)" % n)
-    boot_persist(False)
+
+    def check():  # paused jobs are live: a stopped process tree, its watchdog, its RAM and GPUs
+        n = db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running','paused')").fetchone()[0]
+        live = db.execute("SELECT count(*) FROM jobs WHERE state IN ('running','paused')").fetchone()[0]
+        if live and a.purge:
+            raise Fail("%d jobs are still running or paused here; cancel them before --purge" % live)
+        if n and not a.force:
+            raise Fail("%d unfinished jobs on this host; cancel them, or use --force (running jobs finish, queued ones stay stored)" % n)
+        return n
+    check()
+    was_up = agent_alive()
     stop_agent()
+    try:  # again with the agent stopped: it may have started a queued job since the first look
+        n = check()
+    except Fail:
+        if was_up:
+            detach(["agent"])
+        raise
+    boot_persist(False)
     db.close()
     if a.purge:
         shutil.rmtree(HOME)
@@ -2043,7 +2124,8 @@ SERVER_SCHEMA = """
 CREATE TABLE IF NOT EXISTS hosts(name TEXT PRIMARY KEY, dest TEXT, epoch TEXT, cursor INT DEFAULT 0,
   seen REAL DEFAULT 0, err TEXT, status TEXT, cpu_score REAL, gpu_score REAL, score_src TEXT);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, host TEXT, prio INT, state TEXT, created REAL,
-  sent INT DEFAULT 0, cancel INT DEFAULT 0, eid INT DEFAULT 0, j TEXT, stage TEXT, rev INT DEFAULT 0);
+  sent INT DEFAULT 0, cancel INT DEFAULT 0, eid INT DEFAULT 0, j TEXT, stage TEXT, rev INT DEFAULT 0,
+  tried INT DEFAULT 0, gen INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS events(host TEXT, eid INT, ts REAL, job TEXT, kind TEXT, data TEXT, PRIMARY KEY(host, eid));
 CREATE INDEX IF NOT EXISTS jobs_host ON jobs(host, sent, cancel, state);  -- per-host sync + caps (state last: NOT IN)
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, prio DESC, created);  -- dispatch + terminal sweeps
@@ -2067,7 +2149,8 @@ CREATE TRIGGER IF NOT EXISTS jobs_rev_update AFTER UPDATE ON jobs WHEN NEW.rev I
 def sdb():
     db = connect("server.db", SERVER_SCHEMA)
     have = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
-    for col, decl in (("stage", "TEXT"), ("rev", "INT DEFAULT 0")):  # v0.2 servers predate file staging, and revs
+    for col, decl in (("stage", "TEXT"), ("rev", "INT DEFAULT 0"),  # v0.2 servers predate file staging, and revs
+                      ("tried", "INT DEFAULT 0"), ("gen", "INT DEFAULT 0")):  # and delivery tracking
         if col not in have:
             try:
                 db.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (col, decl))
@@ -2105,16 +2188,35 @@ def remote(dest, args, input=None, timeout=45, pre=""):
         r = subprocess.run([sys.executable, os.path.join(home, "tinyshed.py")] + args, input=input, capture_output=True,
                            text=True, timeout=timeout, env=dict(os.environ, TINYSHED_HOME=home))
     else:  # dest may list alternatives ("box.local,box"): try in order, the one that last worked first
+        unreached = True  # every alternative failed before the remote command could run
         for d in sorted(dest.split(","), key=lambda d: d != _route.get(dest)):
             # sh -c: the host's login shell may be fish or anything else
             r = subprocess.run(SSH + [d, "sh -c " + shlex.quote(pre + REMOTE_PY + " ".join(map(shlex.quote, args)))], input=input,
                                capture_output=True, text=True, timeout=timeout)
             if r.returncode != 255:  # 255 = ssh itself failed (unreachable); every remote op is idempotent
                 _route[dest] = d
+                unreached = False
                 break
+            unreached = unreached and ssh_never_connected(r.stderr)
     if r.returncode:
-        raise Fail((r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1].replace("tinyshed: ", "").replace("tshed: ", ""))
+        msg = (r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1].replace("tinyshed: ", "").replace("tshed: ", "")
+        raise (Unreached if not is_local(dest) and unreached else Fail)(msg)
     return r.stdout
+
+
+class Unreached(Fail):
+    """ssh failed before the remote command ran (no route, refused, unknown name, auth): nothing reached the host."""
+
+
+SSH_UNREACHED = ("ssh: connect to host", "Could not resolve hostname", "No route to host", "Connection refused",
+                 "Network is unreachable", "Permission denied (", "Host key verification failed",
+                 "Connection timed out during banner exchange", "kex_exchange_identification")
+
+
+def ssh_never_connected(stderr):
+    """True if ssh's own error says the session never started (so the command did not run). Anything else, a reset or
+    a timeout mid-session above all, leaves the outcome unknown."""
+    return any(m in stderr for m in SSH_UNREACHED)
 
 
 def ingest(db, host, epoch, events):
@@ -2156,31 +2258,50 @@ def sync_host(name, extra=None):
 
 def _sync_host(db, name, extra):
     h = db.execute("SELECT * FROM hosts WHERE name=?", (name,)).fetchone()
-    submit = []
-    for r in db.execute("SELECT id, j, stage FROM jobs WHERE host=? AND sent=0 AND cancel=0 AND state='pending'", (name,)).fetchall():
+    submit, first = [], []  # first: never tried before this attempt
+
+    def offer(r):  # tried=1 before the request leaves, conditional on the row still being this assignment:
+        # a move in between (new host or gen) wins, and then this copy is never sent
+        if db.execute("UPDATE jobs SET tried=1 WHERE id=? AND host=? AND gen=? AND sent=0 AND cancel=0 AND state='pending'",
+                      (r["id"], name, r["gen"])).rowcount:
+            submit.append(dict(unpack(r["j"]), gen=r["gen"]))
+            if not r["tried"]:
+                first.append(r["id"])
+    for r in db.execute("SELECT id, j, stage, gen, tried FROM jobs WHERE host=? AND sent=0 AND cancel=0 AND state='pending'", (name,)).fetchall():
         st = json.loads(r["stage"]) if r["stage"] else None
         if needs_stage(st, name):  # files first: the job is delivered once its work dir is ready on this host
             if STAGE_MODE == "bg":
                 stage_bg(r["id"], name, st)
             elif STAGE_MODE == "sync" and stage_once(db, r["id"], name, st):
-                submit.append(unpack(r["j"]))
+                offer(r)
         else:
-            submit.append(unpack(r["j"]))
+            offer(r)
     cancel = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE host=? AND sent=1 AND cancel=1 AND state NOT IN (%s)"
                                           % ",".join("?" * len(TERMINAL)), (name,) + TERMINAL)]
-    req = dict(status=True, after=h["cursor"], submit=submit, cancel=cancel, **(extra or {}))
+    # cancelled while a delivery's outcome was unknown: the host may hold it, so it hears the cancel too
+    unsure = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE host=? AND sent=0 AND cancel=1 AND state='pending' AND tried=1", (name,))]
+    req = dict(status=True, after=h["cursor"], submit=submit, cancel=cancel + unsure, **(extra or {}))
     try:
         res = json.loads(remote(h["dest"], ["rpc"], json.dumps(req)))
     except Exception as e:
+        if isinstance(e, Unreached) and first:  # provably never delivered: these may still move without asking the host
+            db.execute("UPDATE jobs SET tried=0 WHERE id IN (%s) AND sent=0" % ",".join("?" * len(first)), first)
         err = str(e)[:200] or type(e).__name__
         went_down = db.execute("UPDATE hosts SET err=? WHERE name=? AND err IS NULL", (err, name)).rowcount
         db.execute("UPDATE hosts SET err=? WHERE name=?", (err, name))
         if went_down:
             fire(dict(host=name, job=None, kind="host_down", ts=time.time(), data=dict(err=err)))
         return None
-    for j in submit:
-        db.execute("UPDATE jobs SET sent=1, state=CASE WHEN state='pending' THEN 'queued' ELSE state END WHERE id=?", (j["id"],))
+    for j in submit:  # only if it is still the assignment that was sent (a move may have happened meanwhile)
+        db.execute("UPDATE jobs SET sent=1, state=CASE WHEN state='pending' THEN 'queued' ELSE state END WHERE id=? AND host=? AND gen=?",
+                   (j["id"], name, j["gen"]))
     ingest(db, name, res["epoch"], res.get("events", []))
+    gone = [jid for jid in unsure if jid in res.get("cancelled", {}) and res["cancelled"][jid] is None]
+    for jid in gone:  # the host never had it, and now refuses it for good: cancelled without ever starting
+        with tx(db):
+            n = db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND host=? AND sent=0 AND state='pending'", (jid, name)).rowcount
+        if n:
+            fire(dict(host=None, job=jid, kind="cancelled", ts=time.time(), data=dict(id=jid, state="cancelled", final=True)))
     st = dict(res["status"], skew=res["status"]["now"] - time.time())
     db.execute("UPDATE hosts SET seen=?, err=NULL, status=? WHERE name=?", (time.time(), json.dumps(st), name))
     if h["err"]:
@@ -2188,22 +2309,46 @@ def _sync_host(db, name, extra):
     return res
 
 
+VRAM_UNKNOWN = 1 << 40  # MB: a GPU whose memory the host did not report is judged on its share alone
+
+
+def gpu_room(c, want, vram_mb):
+    """Where a GPU claim would go on a host as host_caps sees it (fit_gpus, the host's own rule), or None. A host whose
+    queue already waits for a GPU (gpu_blocked) starts no later GPU job, as its schedule() would not."""
+    return None if c["gpu_blocked"] else fit_gpus(want, vram_mb, c["gfree"])
+
+
 def host_caps(db):
     """Per live host, what is left for host-less jobs once its queue and the jobs on their way are counted: cores,
-    RAM (None: not known) and GPU share (summed over its claimable GPUs), plus its core count and claimable GPUs."""
+    RAM (None: not known), and per claimable GPU its free share and VRAM (gfree, as fit_gpus takes it) after the
+    queued GPU jobs were placed the way the host would place them; gpu is the summed free share, for ranking only."""
     caps = {}
     for h in db.execute("SELECT name, status, cpu_score, gpu_score FROM hosts WHERE err IS NULL AND status IS NOT NULL AND seen>?",
                         (time.time() - 120,)):
         s = json.loads(h["status"])
         unsent = [unpack(r["j"]) for r in db.execute("SELECT j FROM jobs WHERE host=? AND sent=0 AND state='pending'", (h["name"],))]
         claimable = set(s.get("gpu_claimable") or ())  # hosts before GPU claims report none
-        gfree = sum(max(0.0, 1 - (g.get("claimed") or 0)) for g in s.get("gpus") or () if g.get("index") in claimable)
+        gfree = {}
+        for g in s.get("gpus") or ():
+            if g.get("index") in claimable:
+                total = g.get("mem_total") or VRAM_UNKNOWN
+                gfree[g["index"]] = [1.0 - (g.get("claimed") or 0), total - (g.get("vram_claimed") or 0), total]
         cap = s.get("mem_cap_mb")
-        caps[h["name"]] = dict(
+        c = caps[h["name"]] = dict(
             cpu=s["free"] - s["queued_cpus"] - sum(j.get("cpus", 1) for j in unsent), cores=s["cores"], ngpu=len(claimable), mem_cap=cap,
-            cpu_score=h["cpu_score"], gpu_score=h["gpu_score"],
-            mem=cap - s.get("mem_claimed_mb", 0) - s.get("queued_mem_mb", 0) - sum(min(j.get("mem_mb") or 0, cap) for j in unsent) if cap else None,
-            gpu=gfree - s.get("queued_gpus", 0) - sum(j.get("gpus") or 0 for j in unsent))
+            cpu_score=h["cpu_score"], gpu_score=h["gpu_score"], gfree=gfree, gpu_blocked=False,
+            mem=cap - s.get("mem_claimed_mb", 0) - s.get("queued_mem_mb", 0) - sum(min(j.get("mem_mb") or 0, cap) for j in unsent) if cap else None)
+        # its queue first (in its own order), then what is on its way: each takes its GPUs, or blocks the rest
+        queued = s.get("queued_gpu")
+        if queued is None and s.get("queued_gpus"):  # a host before queued_gpu: some GPU job waits, where unknown
+            c["gpu_blocked"] = True
+        for want, vram in (queued or []) + [(j.get("gpus"), j.get("vram_mb")) for j in unsent if j.get("gpus")]:
+            got = gpu_room(c, want, vram)
+            if got:
+                take_gpus(gfree, got)
+            else:
+                c["gpu_blocked"] = True
+        c["gpu"] = 0.0 if c["gpu_blocked"] else sum(max(0.0, f[0]) for f in gfree.values())
     return caps
 
 
@@ -2230,15 +2375,18 @@ def dispatch(db):
         able = [h for h, c in caps.items() if not g or c["ngpu"] >= math.ceil(g)]
         if not able:
             continue
+        room = {h: gpu_room(caps[h], g, j.get("vram_mb")) if g else None for h in able}
         ok = [h for h in able if caps[h]["cpu"] >= need(caps[h]) and (caps[h]["mem"] is None or caps[h]["mem"] >= mem(caps[h]))
-              and (not g or caps[h]["gpu"] >= g - EPS)]
+              and (not g or room[h])]
         if not ok:
             break
         best = max(ok, key=lambda h: rank_key(caps[h], bool(g)))
         db.execute("UPDATE jobs SET host=? WHERE id=? AND host IS NULL", (best, r["id"]))
         c = caps[best]
         c["cpu"] -= need(c)
-        c["gpu"] -= g
+        if g:
+            take_gpus(c["gfree"], room[best])
+            c["gpu"] = sum(max(0.0, f[0]) for f in c["gfree"].values())
         if c["mem"] is not None:
             c["mem"] -= mem(c)
         touched.add(best)
@@ -2449,7 +2597,9 @@ def pull_job(db, jid, to=None, srcs=None):
                            pulled=time.time()), f, indent=2)
         done.append("%s → %s" % (src, dst))
         dirs.append(dst)
-    if not srcs and not to:
+    # only a pull of the final results counts as the collection that lets clean_due delete the work dir: a fetch while
+    # the job runs (or of an end state --pull-on does not name) is a snapshot and leaves the bookkeeping alone
+    if not srcs and not to and r["state"] in st.get("pull_on", ()):
         set_stage(db, jid, pulled=None if errs else time.time(), pull_err="; ".join(errs) or None, pull_at=time.time(), pulled_to=dirs)
     return done, errs
 
@@ -2899,8 +3049,8 @@ def owner_cmd(db, part, as_json):
 def cancel(db, jid):
     with tx(db):
         db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (jid,))
-        n = db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND sent=0 AND state='pending'", (jid,)).rowcount
-    if n:  # never left the server
+        n = db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND sent=0 AND tried=0 AND state='pending'", (jid,)).rowcount
+    if n:  # never left the server (one that may have reached a host is cancelled there, at the next sync)
         fire(dict(host=None, job=jid, kind="cancelled", ts=time.time(), data=dict(id=jid, state="cancelled", final=True)))
 
 
@@ -2929,20 +3079,33 @@ def host_answer(res, key, host):
 
 
 def move_job(db, jid, host):
-    """Re-pin a waiting job to another host (None: any host). A job already queued on a host is withdrawn
-    from it first; that is conditional on it still being queued there, so it never runs twice."""
+    """Re-pin a waiting job to another host (None: any host). A job that is, or may be (a delivery whose answer was
+    lost: tried), on a host is withdrawn from it first; that is conditional on it still being queued there, and the host
+    keeps refusing that assignment (its gen) afterwards, so a late copy of it cannot start: it never runs twice."""
     r = waiting_job(db, jid, "moved")
     if host and not db.execute("SELECT 1 FROM hosts WHERE name=?", (host,)).fetchone():
         raise Fail("unknown host %r (see: tshed hosts)" % host)
     if r["host"] == host:
         return
-    if r["sent"]:
-        state = host_answer(sync_host(r["host"], dict(withdraw=[jid])), "withdrawn", r["host"]).get(jid)
-        if state not in ("moved", None):
-            raise Fail("%s is already %s on %s; not moved" % (jid, state, r["host"]))
-        r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-    # eid=0: event ids are per host; the old host's late events no longer match (ingest checks the host)
-    db.execute("UPDATE jobs SET host=?, sent=0, state='pending', eid=0, cancel=0 WHERE id=?", (host, jid))
+    for _ in range(3):
+        if r["host"] and (r["sent"] or r["tried"]):
+            res = sync_host(r["host"], dict(withdraw=[jid], withdraw_gen={jid: r["gen"]}))
+            if res is None and not r["sent"]:
+                raise Fail("%s may have reached %s (its answer was lost) and %s is unreachable now; not moved, so it cannot "
+                           "run twice: retry once the host is back, or cancel it" % (jid, r["host"], r["host"]))
+            state = host_answer(res, "withdrawn", r["host"]).get(jid)
+            if state not in ("moved", None):
+                raise Fail("%s is already %s on %s; not moved" % (jid, state, r["host"]))
+            cond = "sent=sent"
+        else:  # nothing was ever sent: only if no delivery started meanwhile (sync sets tried first)
+            cond = "sent=0 AND tried=0"
+        # eid=0: event ids are per host; the old host's late events no longer match (ingest checks the host).
+        # gen+1: a new assignment, which the old host's tombstone for the old one does not block (moving back)
+        if db.execute("UPDATE jobs SET host=?, sent=0, tried=0, gen=gen+1, state='pending', eid=0, cancel=0 "
+                      "WHERE id=? AND host IS ? AND gen=? AND %s" % cond, (host, jid, r["host"], r["gen"])).rowcount:
+            return
+        r = waiting_job(db, jid, "moved")  # a sync or another move got in between: look again
+    raise Fail("%s kept changing while being moved; try again" % jid)
 
 
 def force_job(db, jid):
@@ -2951,10 +3114,11 @@ def force_job(db, jid):
     r = waiting_job(db, jid, "forced")
     host = r["host"]
     if not host:
-        cap, _ = host_caps(db)
-        if not cap:
-            raise Fail("no live host to run %s on" % jid)
-        host = max(cap, key=cap.get)
+        caps, g = host_caps(db), unpack(r["j"]).get("gpus") or 0
+        able = {h: c for h, c in caps.items() if not g or c["ngpu"] >= math.ceil(g)}
+        if not able:
+            raise Fail("no live host %sto run %s on" % ("with %g GPUs " % g if g and caps else "", jid))
+        host = max(able, key=lambda h: (able[h]["cpu"], h))
         db.execute("UPDATE jobs SET host=? WHERE id=? AND host IS NULL", (host, jid))
     # one round trip: an undelivered job is submitted, then forced, in the same rpc
     return host, host_answer(sync_host(host, dict(force=[jid])), "forced", host).get(jid)

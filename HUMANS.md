@@ -36,7 +36,8 @@ Running jobs are never disturbed, and options you leave out keep their installed
 - `--no-boot` — don't start the agent at boot.
 
 `tshed uninstall gpu1` stops the agent and removes the boot entry but keeps the host's data;
-`--purge` deletes it too. It refuses while the host has unfinished jobs unless you pass `--force`.
+`--purge` deletes it too. It refuses while the host has unfinished jobs unless you pass `--force`,
+and `--purge` always refuses while a job is running or paused there.
 
 Check on them:
 
@@ -195,7 +196,7 @@ tshed wait sweep                      # ... done pulled out → /home/me/results
 included, ignored files not), in its own checkout on the host, so you can keep editing while it runs.
 `--push` copies extra files or folders next to it; `--pull` copies results back when the job ends,
 into folders you name, with a `tshed-ID.json` that records what produced them. `tshed fetch ID`
-copies them at any time, also from a running job.
+copies them at any time, also from a running job; such a snapshot does not replace the final pull.
 
 After the pull the job's work dir on the host is deleted (`--keep-work` keeps it), so pull everything
 you want to keep. The code is never lost: `tshed checkout sweep --diff` shows the changes it ran with,

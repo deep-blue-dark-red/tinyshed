@@ -65,7 +65,8 @@ unfinished job of that name wins).
   gets `tshed-ID.json` (job, host, state, rc, command, times, git snapshot).
 - **After the pull the job's work dir on the host is deleted.** Anything not in `--pull` is gone;
   use `--keep-work` only when someone must inspect the host afterwards.
-- `tshed fetch ID [SRC...] [--to DIR]` copies results now, also from a running job (a snapshot).
+- `tshed fetch ID [SRC...] [--to DIR]` copies results now, also from a running job (a snapshot; the
+  final `--pull` still happens when it ends).
 - What code did a job run? `tshed checkout ID --diff` (only its uncommitted changes) or
   `tshed checkout ID DIR` (the whole tree), from the server's snapshot store; never look on the host.
 - With `-H`, a staging failure aborts the submit: nothing is queued; fix and resubmit.

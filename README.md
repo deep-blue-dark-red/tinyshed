@@ -24,7 +24,8 @@ keeps every log, and moves your code there and your results back.
 - **Strictly greedy by priority.** The highest-priority job is first in line and gets first pick of
   whatever is free; nothing behind it takes what it is waiting for. See [Claims](#claims-cores-ram-gpus).
 - **Jobs that break their limits are killed.** A job over its RAM limit (`-m`, the whole process tree),
-  its runtime limit or its stall limit is terminated, process group and all, and ends as `oom`,
+  its runtime limit or its stall limit is terminated, every process of its session (all its process groups),
+  and ends as `oom`,
   `timeout` or `stalled`: retried if you allowed it.
 - **Disk and RAM are watched.** Every host reports free disk (home and `/tmp`), free memory and each
   job's live and peak RSS against what it reserved; a disk under 2 GB turns red and fires `OnCriticalDisk`.
@@ -101,7 +102,8 @@ A host is any machine the server can ssh into. There is nothing to install on it
 - **Per-host settings** (cores, claimable GPUs, RAM, slack): `tshed config --host gpu1 --edit`. See
   [Config](#host-columns).
 - **Remove:** `tshed uninstall gpu1` stops the agent and removes the boot entry; the host's queue and
-  logs stay unless you add `--purge`.
+  logs stay unless you add `--purge`, which refuses while a job is running or paused there (a paused job still
+  holds processes, RAM and GPUs).
 - **Optional on a host:** `taskset` (core pinning), `git` and `rsync` (`--git`, `--push`, `--pull`),
   `mosh-server` (attach), `nvidia-smi` (GPUs), `py-spy` (python stacks).
 
@@ -316,7 +318,11 @@ fitted below what was asked; `show` prints both.
 A job without `-H` goes to the best host first: the live host with the highest score that has room for it
 now, else the next best, and so on. GPU jobs go by GPU score, all others by CPU score. Hosts without a
 score come after those with one, by idle cores (GPU jobs: free GPU share). If no host has room, the job
-waits on the server, and so do the jobs behind it.
+waits on the server, and so do the jobs behind it. "Room" for GPUs is judged per GPU, the way the host
+places them: `-g 1` needs one whole free GPU (two half-free ones are not one), and `--vram` must fit on that
+GPU. The host's own queued GPU jobs are placed first, in its order; one that does not fit keeps later GPU
+jobs off that host, as it would there. `edit --force` on a host-less job picks the live host with the most
+spare cores among those with enough GPUs.
 
 ```sh
 tshed score --from ~/git/stdbench/bench-results   # import from stdbench's clpeak runs
@@ -393,7 +399,8 @@ the end of `wait`; `fetch` pulls on demand. Failures are shown by `show` and ret
 Every step is idempotent, and a checkout interrupted halfway is redone.
 
 **Cleanup.** Work dirs are scratch. Once a job has ended and its pull succeeded (or it wanted none),
-its work dir is deleted on every host that has a copy. Anything not in `--pull` goes with it;
+its work dir is deleted on every host that has a copy. Only the pull of the final results counts: a
+`tshed fetch` while the job runs is a snapshot and never makes the work dir eligible. Anything not in `--pull` goes with it;
 `--keep-work` keeps it. The snapshot is kept for good: it holds only what differs from history. So
 are the log and the job record. `tshed checkout ID` rebuilds the code, `tshed checkout ID --diff`
 shows just its uncommitted changes.
@@ -447,15 +454,20 @@ median is off by more than 50%) and peak memory.
   withdrawn there, which succeeds only if it has not started (a conditional update), and is then sent
   to the new host under the same id, with its files restaged. If the old host is unreachable or the
   job already started, nothing changes. `-H any` lets the server choose.
+  - A delivery whose answer was lost (ssh dropped after the host took it) counts as delivered: the job
+    is withdrawn like a queued one, and stays put while that host is unreachable. Only an ssh failure
+    that provably never connected (refused, no route, unknown name, auth) leaves it free to move.
+  - Each assignment has a generation. A host remembers the ones it gave up (and jobs cancelled before
+    they arrived), so a late copy of a withdrawn delivery is refused instead of starting a second run.
 - **Force** (`edit --force`, `F`) starts a waiting job now, ahead of priority order and retry backoff.
   It takes idle cores first, then shares busy ones.
-- **Pause** (`pause`, `Z`). SIGSTOP to the job's process group: it becomes `paused` and its cores go back
+- **Pause** (`pause`, `Z`). SIGSTOP to every process of the job's session: it becomes `paused` and its cores go back
   to the scheduler, so queued jobs can start. Memory stays held.
   - **Resume** (`resume`, `Z` again) does not continue it at once. The job waits for cores in
     priority order like a queued job, then is re-pinned to whatever cores it gets (Linux) and sent
     SIGCONT. Pausing again before that cancels the resume.
   - Paused time does not count toward the timeout, the stall limit or the run time.
-- **Cancel** (`cancel`, `K`) kills the process group: TERM, then KILL after 10 s. It works on paused jobs
+- **Cancel** (`cancel`, `K`) kills the job's session: TERM, then KILL after 10 s, until none of it is left. It works on paused jobs
   too.
 
 Priority, move, force, pause and resume need the job's host to be reachable. Cancel is remembered and
@@ -546,7 +558,9 @@ hooks need something listening: `serve`, the dashboard, or phone-home.
   - pins the job with `taskset`, gives it its GPUs and captures its output to `~/.tinyshed/logs/ID.log`;
   - enforces the timeout, the memory limit (summed RSS of the process tree, polled every 2 s) and the
     stall limit;
-  - kills the whole process group when a limit is hit.
+  - kills the whole session (every process group in it) when a limit is hit. A job is its session: what it
+    starts with `set -m` or `&` is counted, paused and killed with it; only a process that calls `setsid`
+    itself escapes (Linux cgroups would close that, tshed does not use them).
 
   The agent detects a dead watchdog through a lock the watchdog holds, kills its orphans and marks the
   attempt `lost`.

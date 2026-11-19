@@ -1444,5 +1444,251 @@ class TestCli(Base):
         self.assertNotIn("_run", public)  # internal commands have no help= and stay hidden
 
 
+# ───────────────────────────────────────────────────────────────── review fixes: ownership and lifecycle
+
+class LoopbackHost(ServerBase):
+    """Server and host share one temp home: remote() runs the host's rpc in-process, so a sync is real end to end.
+    lose_reply: the request is processed, then the answer is lost (an ssh drop after the command ran)."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("INSERT INTO hosts(name, dest) VALUES('h2', 'local:/elsewhere')")
+        self.mode, self.sent = "ok", []
+        p = mock.patch.object(t, "remote", self.remote)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def remote(self, dest, args, input=None, **kw):
+        req = json.loads(input)
+        self.sent.append((dest, req))
+        if self.mode == "unreached":
+            raise t.Unreached("ssh: connect to host h1 port 22: Connection refused")
+        if self.mode == "down":
+            raise t.Fail("timed out")
+        out = json.dumps(t.rpc(req))
+        if self.mode == "lose_reply":
+            raise t.Fail("Connection reset by peer")
+        return out
+
+    def row(self, jid):
+        return self.db.execute("SELECT host, state, sent, tried, gen, cancel FROM jobs WHERE id=?", (jid,)).fetchone()
+
+    def host_state(self, jid):
+        return t.state_of(t.hdb(), jid)
+
+
+class TestDelivery(LoopbackHost):
+    def test_move_after_lost_reply_withdraws_first(self):
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.mode = "lose_reply"
+        self.assertIsNone(t.sync_host("h1"))
+        self.assertEqual(self.host_state(jid), "queued")  # it got there...
+        self.assertEqual(self.row(jid)[:4], ("h1", "pending", 0, 1))  # ...but the server only knows it may have
+        self.mode = "ok"
+        t.move_job(self.db, jid, "h2")
+        self.assertEqual(self.host_state(jid), "moved")  # withdrawn from h1 before it was re-pinned
+        self.assertEqual(self.row(jid)[:5], ("h2", "pending", 0, 0, 1))
+        late = dict(self.sent[0][1]["submit"][0])  # the first copy, delivered late (a slow ssh session)
+        t.rpc(dict(submit=[late]))
+        self.assertEqual(self.host_state(jid), "moved")  # never revived
+
+    def test_move_with_unknown_outcome_and_host_down_refuses(self):
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.mode = "lose_reply"
+        t.sync_host("h1")
+        self.mode = "down"
+        with self.assertRaisesRegex(t.Fail, "may have reached h1"):
+            t.move_job(self.db, jid, "h2")
+        self.assertEqual(self.row(jid)[0], "h1")
+
+    def test_never_reached_host_moves_freely(self):
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.mode = "unreached"
+        t.sync_host("h1")
+        self.assertEqual(self.row(jid)[3], 0)  # ssh never connected: provably not delivered
+        n = len(self.sent)
+        t.move_job(self.db, jid, "h2")  # h1 is still down, and need not be asked
+        self.assertEqual((self.row(jid)[0], len(self.sent)), ("h2", n))
+
+    def test_withdraw_of_absent_job_blocks_its_late_submit(self):
+        t.rpc(dict(withdraw=["j1"], withdraw_gen={"j1": 0}))
+        t.rpc(dict(submit=[job("j1", gen=0)]))
+        self.assertIsNone(self.host_state("j1"))
+        t.rpc(dict(submit=[job("j1", gen=1)]))  # moved back: a newer assignment
+        self.assertEqual(self.host_state("j1"), "queued")
+
+    def test_generation_gates_moving_back(self):
+        t.rpc(dict(submit=[job("j1", gen=0)]))
+        t.rpc(dict(withdraw=["j1"], withdraw_gen={"j1": 0}))
+        t.rpc(dict(submit=[job("j1", gen=0)]))
+        self.assertEqual(self.host_state("j1"), "moved")
+        t.rpc(dict(submit=[job("j1", gen=1)]))
+        self.assertEqual(self.host_state("j1"), "queued")
+
+    def test_move_racing_a_sync_is_never_sent(self):
+        """A sync read the row; a move re-pinned it before the sync marked it tried: the stale copy stays home."""
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.db.execute("UPDATE jobs SET stage=? WHERE id=?", (json.dumps(dict(push=[["f", "f", False]])), jid))
+
+        def stage_then_moved(db, jid_, host, st):  # runs between the sync's read and its offer
+            t.move_job(self.db, jid_, "h2")
+            return True
+        with mock.patch.object(t, "stage_once", stage_then_moved), mock.patch.object(t, "STAGE_MODE", "sync"):
+            t.sync_host("h1")
+        self.assertEqual([r["submit"] for d, r in self.sent if d == "local:/nowhere"], [[]])
+        self.assertIsNone(self.host_state(jid))
+        self.assertEqual(self.row(jid)[:5], ("h2", "pending", 0, 0, 1))
+
+    def test_cancel_after_lost_reply_reaches_the_host(self):
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.mode = "lose_reply"
+        t.sync_host("h1")
+        self.mode = "ok"
+        t.cancel(self.db, jid)
+        self.assertEqual(self.row(jid)[1], "pending")  # not cancelled on the server alone: the host may hold it
+        t.sync_host("h1")
+        self.assertEqual(self.host_state(jid), "cancelled")
+        self.assertEqual(self.row(jid)[1], "cancelled")
+
+    def test_cancel_of_never_arrived_job_is_final_on_the_host(self):
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.mode = "unreached"
+        t.sync_host("h1")
+        self.db.execute("UPDATE jobs SET tried=1 WHERE id=?", (jid,))  # say the outcome was unknown
+        late = dict(t.unpack(self.db.execute("SELECT j FROM jobs WHERE id=?", (jid,)).fetchone()[0]), gen=0)
+        self.mode = "ok"
+        t.cancel(self.db, jid)
+        t.sync_host("h1")
+        self.assertEqual(self.row(jid)[1], "cancelled")
+        self.assertIn("cancelled", self.kinds())
+        t.rpc(dict(submit=[late]))  # the lost copy turns up after all
+        self.assertIsNone(self.host_state(jid))
+
+
+class TestFinalPull(LoopbackHost):
+    def setUp(self):
+        super().setUp()
+        self.out = os.path.join(self.home, "results")
+        self.jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.db.execute("UPDATE jobs SET sent=1, state='running', stage=? WHERE id=?",
+                        (json.dumps(dict(git="abc", staged="h1", pull=[["out", self.out]], pull_on=["done"])), self.jid))
+        for name, fn in (("remote", lambda dest, args, input=None, **kw: json.dumps(dict(paths={"out": ["/w/out", True, True]}))),
+                         ("over_ssh", lambda dest, argv_for, **kw: "")):
+            p = mock.patch.object(t, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_fetch_while_running_does_not_count_as_collected(self):
+        done, errs = t.pull_job(self.db, self.jid)
+        self.assertEqual((len(done), errs), (1, []))
+        self.db.execute("UPDATE jobs SET state='done' WHERE id=?", (self.jid,))
+        self.assertEqual(t.pulls_due(self.db), [self.jid])  # the final results are still owed
+        self.assertEqual(t.clean_due(self.db), [])  # so the work dir must stay
+        t.pull_job(self.db, self.jid)
+        self.assertEqual(t.pulls_due(self.db), [])
+        self.assertEqual(t.clean_due(self.db), [self.jid])
+
+
+class TestForceHostless(ServerBase):
+    def test_force_picks_the_host_with_most_spare_cores(self):
+        for name, free, ngpu in (("h1", 2, 0), ("h2", 6, 0), ("g", 4, 1)):
+            self.db.execute("INSERT OR REPLACE INTO hosts(name, dest, seen, status) VALUES(?,?,?,?)", (name, "local", time.time(), json.dumps(
+                dict(free=free, cores=8, queued_cpus=0, gpus=[dict(index=i, claimed=0) for i in range(ngpu)], gpu_claimable=list(range(ngpu))))))
+        cpu = t.add_job(self.db, dict(name="c", cmd="true"))
+        gpu = t.add_job(self.db, dict(name="g", cmd="true", gpus=1))
+        with mock.patch.object(t, "sync_host", lambda host, extra=None: dict(forced={k: "running" for k in extra["force"]})):
+            self.assertEqual(t.force_job(self.db, cpu), ("h2", "running"))
+            self.assertEqual(t.force_job(self.db, gpu), ("g", "running"))  # the only host it can run on
+        self.db.execute("DELETE FROM hosts")
+        with self.assertRaisesRegex(t.Fail, "no live host"):
+            t.force_job(self.db, t.add_job(self.db, dict(name="d", cmd="true")))
+
+
+class TestGpuPlacement(ServerBase):
+    def status(self, name, gpus, score=None, queued_gpu=()):
+        self.db.execute("INSERT OR REPLACE INTO hosts(name, dest, seen, status, gpu_score) VALUES(?,?,?,?,?)", (name, "local", time.time(), json.dumps(dict(
+            free=8, cores=8, queued_cpus=0, gpu_claimable=list(range(len(gpus))), queued_gpus=sum(q[0] for q in queued_gpu),
+            queued_gpu=[list(q) for q in queued_gpu],
+            gpus=[dict(index=i, mem_total=24000, claimed=c, vram_claimed=v) for i, (c, v) in enumerate(gpus)])), score))
+
+    def host(self, jid):
+        return self.db.execute("SELECT host FROM jobs WHERE id=?", (jid,)).fetchone()[0]
+
+    def test_whole_gpu_needs_one_whole_device(self):
+        self.db.execute("DELETE FROM hosts")
+        self.status("fast", [(0.5, 0), (0.5, 0)], score=50)  # one GPU's worth of share in total, but on two devices
+        self.status("slow", [(0.0, 0)], score=10)
+        jid = t.add_job(self.db, dict(name="g", cmd="true", gpus=1))
+        t.dispatch(self.db)
+        self.assertEqual(self.host(jid), "slow")
+
+    def test_vram_must_fit_on_the_device(self):
+        self.db.execute("DELETE FROM hosts")
+        self.status("fast", [(0.25, 22000)], score=50)  # share left, VRAM not
+        self.status("slow", [(0.0, 0)], score=10)
+        jid = t.add_job(self.db, dict(name="g", cmd="true", gpus=0.5, vram_mb=8000))
+        t.dispatch(self.db)
+        self.assertEqual(self.host(jid), "slow")
+
+    def test_queued_gpu_jobs_are_placed_first(self):
+        self.db.execute("DELETE FROM hosts")
+        self.status("fast", [(0.0, 0), (0.0, 0)], score=50, queued_gpu=[(1, 0)])  # its queue takes GPU 0
+        a = t.add_job(self.db, dict(name="a", cmd="true", gpus=1))
+        b = t.add_job(self.db, dict(name="b", cmd="true", gpus=1))
+        t.dispatch(self.db)
+        self.assertEqual((self.host(a), self.host(b)), ("fast", None))  # GPU 1 for a, nothing left for b
+
+    def test_host_reports_queued_gpu_requests_in_order(self):
+        t.rpc(dict(submit=[job("lo", gpus=0.5, vram_mb=100), job("hi", gpus=1, prio=9), job("cpu")]))
+        self.assertEqual(t.status(t.hdb(), dict(cores="0-1"))["queued_gpu"], [[1.0, 0], [0.5, 100]])
+
+
+class TestTeardown(Base):
+    def args(self, **kw):
+        return __import__("argparse").Namespace(**dict(dict(purge=True, force=False), **kw))
+
+    def setUp(self):
+        super().setUp()
+        for name in ("stop_agent", "boot_persist"):  # never the machine's real crontab or agent
+            p = mock.patch.object(t, name, lambda *a: None)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_paused_job_blocks_purge(self):
+        t.rpc(dict(submit=[job("j1")]))
+        t.hdb().execute("UPDATE jobs SET state='paused' WHERE id='j1'")
+        with self.assertRaisesRegex(t.Fail, "running or paused"):
+            t.teardown(self.args())
+        with self.assertRaisesRegex(t.Fail, "running or paused"):
+            t.teardown(self.args(force=True))
+        self.assertTrue(os.path.exists(os.path.join(self.home, "host.db")))
+
+    def test_job_started_before_the_agent_stopped_blocks_purge(self):
+        t.rpc(dict(submit=[job("j1")]))
+        started = lambda: t.hdb().execute("UPDATE jobs SET state='running' WHERE id='j1'")
+        with mock.patch.object(t, "stop_agent", started):
+            with self.assertRaisesRegex(t.Fail, "still running"):
+                t.teardown(self.args(force=True))
+        self.assertEqual(self.launched, [["agent"]])  # the agent it stopped is started again
+        self.assertTrue(os.path.exists(os.path.join(self.home, "host.db")))
+
+
+@unittest.skipUnless(hasattr(os, "getsid"), "needs sessions")
+class TestKillSession(unittest.TestCase):
+    def test_kill_reaches_other_process_groups(self):
+        """set -m puts the background sleep in its own process group, inside the job's session."""
+        p = subprocess.Popen(["bash", "-c", "set -m; sleep 60 & echo $!; wait"], stdout=subprocess.PIPE, text=True,
+                             start_new_session=True)
+        child = int(p.stdout.readline())
+        self.assertNotEqual(os.getpgid(child), p.pid)
+        self.assertIn(child, t.session_pids(p.pid))
+        t.kill_group(p, grace=2)
+        p.stdout.close()
+        deadline = time.time() + 5
+        while time.time() < deadline and child in t.session_pids(p.pid):
+            time.sleep(0.05)
+        self.assertEqual(t.session_pids(p.pid), [])
+
+
 if __name__ == "__main__":
     unittest.main()

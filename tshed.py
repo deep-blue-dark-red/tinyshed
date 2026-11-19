@@ -1454,11 +1454,44 @@ def cpu_freq_ghz(cores):
             return sum(vals) / len(vals) / 1e3
     except (OSError, ValueError):
         pass
-    if sys.platform == "darwin":  # intel macs; apple silicon hides the clock
-        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+    if sys.platform == "darwin":
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):  # intel macs
             return int(subprocess.run(["sysctl", "-n", "hw.cpufrequency"], capture_output=True, text=True,
                                       timeout=5).stdout) / 1e9
+        with contextlib.suppress(OSError, subprocess.SubprocessError):  # apple silicon hides the live clock
+            return parse_dvfs(subprocess.run(["ioreg", "-rn", "pmgr", "-d1"], capture_output=True, text=True,
+                                             timeout=10).stdout)
     return None
+
+
+def parse_dvfs(out):
+    """Top clock in GHz of the fastest CPU cluster, from Apple Silicon's `ioreg -rn pmgr` frequency tables
+    (voltage-states1-sram: efficiency cores, voltage-states5-sram: performance cores; little-endian
+    (frequency, voltage) u32 pairs, Hz on M1 and kHz on later chips). None when there is no table."""
+    top = 0
+    for hexs in re.findall(r'"voltage-states[15]-sram" = <([0-9a-f]+)>', out):
+        raw = bytes.fromhex(hexs[:len(hexs) // 16 * 16])
+        for i in range(0, len(raw), 8):
+            f = int.from_bytes(raw[i:i + 4], "little")
+            top = max(top, f * 1000 if f < 100_000_000 else f)
+    return top / 1e9 if top else None
+
+
+def parse_vm_stat(out):
+    """Available MB from macOS `vm_stat`: free, speculative and inactive pages (what can be handed out without
+    swapping or compressing), the counterpart of Linux MemAvailable. None when the output is not vm_stat's."""
+    size = re.search(r"page size of (\d+) bytes", out)
+    pages = {k: int(v) for k, v in re.findall(r"^Pages (free|speculative|inactive):\s+(\d+)", out, re.M)}
+    return sum(pages.values()) * int(size.group(1)) >> 20 if size and "free" in pages else None
+
+
+def vm_stat():
+    if sys.platform != "darwin":
+        return ""
+    try:
+        return subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 RAPL = "/sys/class/powercap"
@@ -1523,20 +1556,42 @@ def system_w():
                     return uw / 1e6
     except (OSError, ValueError):
         pass
-    if sys.platform == "darwin":  # ioreg needs no root: battery draw, else the charger's wattage
-        try:
-            out = subprocess.run(["ioreg", "-rc", "AppleSmartBattery"], capture_output=True, text=True,
-                                 timeout=10).stdout
-            m = re.search(r'"Amperage" = (-?\d+)', out)  # mA, negative when discharging
-            if m and int(m.group(1)) < 0:  # discharging: battery current is real consumption
-                v = re.search(r'"(?:AppleRaw)?BatteryVoltage" = (\d+)', out)
-                if v:
-                    return -int(m.group(1)) * int(v.group(1)) / 1e6
-            w = re.search(r'"Watts"=(\d+)', out)  # plugged in: charger wattage, an upper bound not a reading
-            return int(w.group(1)) if w else None
-        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-            pass
-    return None
+    out = ioreg_battery()  # macOS, no root: battery draw, else the charger's wattage
+    b = parse_battery(out)
+    if b and b["watts"]:  # discharging: battery current is real consumption
+        return b["watts"]
+    w = re.search(r'"Watts"=(\d+)', out)  # plugged in: charger wattage, an upper bound not a reading
+    return int(w.group(1)) if w else None
+
+
+def ioreg_battery():
+    """macOS's AppleSmartBattery registry entry as text; '' on other systems and on Macs without a battery."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        return subprocess.run(["ioreg", "-rc", "AppleSmartBattery"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def parse_battery(out):
+    """ioreg AppleSmartBattery text -> dict(pct, on_battery, eta_min, watts), None without a battery (desktops).
+    eta_min is macOS's own minutes-until-empty, None on mains and while it is still estimating (65535);
+    watts is the discharge rate, None unless discharging."""
+    f = dict(re.findall(r'^\s*"(\w+)" = (-?\d+|Yes|No)\s*$', out, re.M))
+    try:
+        if f.get("BatteryInstalled") == "No" or int(f["MaxCapacity"]) <= 0:
+            return None
+        pct = min(100, round(100 * int(f["CurrentCapacity"]) / int(f["MaxCapacity"])))  # intel macs report mAh, not %
+        on_battery = f["ExternalConnected"] == "No"
+        eta = int(f.get("TimeRemaining", f.get("AvgTimeToEmpty", 65535)))
+        ma, mv = int(f.get("Amperage", 0)), int(f.get("AppleRawBatteryVoltage", f.get("Voltage", 0)))  # mA < 0: discharging
+    except (KeyError, ValueError):
+        return None
+    if ma >= 1 << 63:  # some Macs print the signed current as unsigned 64-bit
+        ma -= 1 << 64
+    return dict(pct=pct, on_battery=on_battery, eta_min=eta if on_battery and 0 < eta < 65535 else None,
+                watts=-ma * mv / 1e6 if ma < 0 and mv else None)
 
 
 def power_parts(db, gpus):
@@ -1591,6 +1646,8 @@ def status(db, cfg):
                     mem_avail = int(line.split()[1]) >> 10
     except (OSError, ValueError):
         pass
+    if mem_avail is None:
+        mem_avail = parse_vm_stat(vm_stat())
     gpus = []
     if shutil.which("nvidia-smi"):
         try:
@@ -1600,6 +1657,9 @@ def status(db, cfg):
         except (OSError, subprocess.SubprocessError):
             pass
     power = {k: round(v, 1) for k, v in power_parts(db, gpus).items()}
+    battery = parse_battery(ioreg_battery())
+    if battery:
+        battery = dict(pct=battery["pct"], on_battery=battery["on_battery"], eta_min=battery["eta_min"])
     warn = []
     if pct is not None and pct > 100:  # impossible with sound counters: jobs are pinned to their cores
         warn.append("CPU% >100%: limit breach")
@@ -1618,7 +1678,7 @@ def status(db, cfg):
                 load=os.getloadavg()[0], cpu_pct=pct, cpu_ghz=round(ghz, 2) if ghz is not None else None,
                 mem_total_mb=mem_total, mem_avail_mb=mem_avail,
                 mem_used_mb=mem_used_mb, mem_reserved_mb=mem_reserved_mb, jobs=job_live,
-                power_w=round(sum(power.values()), 1) if power else None, power_parts=power, warnings=warn,
+                power_w=round(sum(power.values()), 1) if power else None, power_parts=power, battery=battery, warnings=warn,
                 disk_free_gb=round(shutil.disk_usage(HOME).free / 2 ** 30, 1), disk_free=dfree, gpus=gpus, agent=agent_alive(),
                 counts={r[0]: r[1] for r in db.execute("SELECT state, count(*) FROM jobs GROUP BY state")},
                 queued_cpus=queued[0], queued_mem_mb=queued[1], queued_gpus=queued[2], queued_gpu=queued_gpu,
@@ -4041,7 +4101,7 @@ def host_segs(h, gpu_w=3):
     notes = h["err"] or "; ".join(n for n in (
         "agent down" if s and not s.get("agent") else "",
         "v%s, server is v%s: run tshed install" % (s.get("version"), VERSION) if s and s.get("version") != VERSION else "",
-        power_note(s),
+        ", ".join(n for n in (battery_note(s), power_note(s)) if n),
         *warnings) if n)
     return [(HOST, "%-12s" % h["name"][:12]), ("", "  "), (state[0], "%-7s" % state[1]),
             ("", " %5s" % ("%.1f" % s["load"] if s else "-")),
@@ -4053,6 +4113,17 @@ def host_segs(h, gpu_w=3):
             (DIM, "  %6s  " % (fmt_dur(time.time() - h["seen"]) if h["seen"] else "never")),
             ("", "%6s  " % ("%.1fGHz" % s["cpu_ghz"] if s.get("cpu_ghz") is not None else "-")),
             (BOLD_RED if h["err"] else YELLOW, clean(notes))]
+
+
+def battery_note(s):
+    """'battery 70%, 1hr 3min' for a laptop running on its battery (the time left is the host OS's estimate, left out
+    while it has none); '' on mains and on hosts without a battery."""
+    b = s.get("battery")
+    if not b or not b.get("on_battery"):
+        return ""
+    eta = b.get("eta_min")
+    left = "" if not eta else ", " + ("%dhr %dmin" % divmod(eta, 60) if eta >= 60 else "%dmin" % eta)
+    return "battery %d%%%s" % (b["pct"], left)
 
 
 def power_note(s):

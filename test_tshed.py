@@ -25,7 +25,7 @@ class Base(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="tshed-test-")
         self.home = self._tmp.name
         self._saved = {k: getattr(t, k) for k in ("HOME", "detach", "fire", "agent_alive", "disk_free", "sync_all", "tx", "connect",
-                                                  "cpu_topology")}
+                                                  "cpu_topology", "ioreg_battery", "vm_stat")}
         self._dbs = []
         t.connect = lambda *a, _c=t.connect: self._dbs.append(_c(*a)) or self._dbs[-1]  # closed in tearDown
         t.HOME = self.home
@@ -35,6 +35,8 @@ class Base(unittest.TestCase):
         t.detach = lambda args, **kw: self.launched.append(args) or FakeProc()
         t.agent_alive = lambda: True
         t.cpu_topology = lambda cfg: {}  # hermetic: not the test machine's own CPU layout
+        t.ioreg_battery = lambda: ""  # nor its battery
+        t.vm_stat = lambda: ""  # nor its memory
         self.cfg({"name": "h1", "cores": "0-1"})
 
     def tearDown(self):
@@ -712,6 +714,66 @@ class TestPower(Base):
     def test_system_reading_already_includes_gpu(self):
         t.system_w = lambda: 90.0  # battery / macOS
         self.assertEqual(t.power_parts(self.db, [dict(power=50.0)]), {"system": 90.0})
+
+    IOREG = """+-o AppleSmartBattery  <class AppleSmartBattery, id 0x1000>
+    {
+      "CurrentCapacity" = %d
+      "TimeRemaining" = %d
+      "Amperage" = %d
+      "ExternalConnected" = %s
+      "AppleRawBatteryVoltage" = 12000
+      "BatteryInstalled" = Yes
+      "MaxCapacity" = %d
+      "AdapterDetails" = {"Watts"=65,"Current"=3250}
+    }
+"""
+
+    def test_parse_battery(self):
+        b = t.parse_battery(self.IOREG % (70, 63, -1000, "No", 100))
+        self.assertEqual(b, dict(pct=70, on_battery=True, eta_min=63, watts=12.0))
+        self.assertEqual(t.parse_battery(self.IOREG % (70, 63, (1 << 64) - 1000, "No", 100))["watts"], 12.0)  # unsigned print
+        self.assertIsNone(t.parse_battery(self.IOREG % (70, 65535, -1000, "No", 100))["eta_min"])  # still estimating
+        self.assertEqual(t.parse_battery(self.IOREG % (96, 19, 1555, "Yes", 100)),  # charging: 19 is time to full
+                         dict(pct=96, on_battery=False, eta_min=None, watts=None))
+        self.assertEqual(t.parse_battery(self.IOREG % (3500, 63, -1000, "No", 5000))["pct"], 70)  # intel macs: mAh
+        self.assertIsNone(t.parse_battery(""))  # desktop, or not macOS
+
+    def test_system_w_macos(self):
+        t.ioreg_battery = lambda: self.IOREG % (70, 63, -1000, "No", 100)
+        self.assertEqual(self._system_w(), 12.0)  # on battery: the discharge rate
+        self.assertEqual(t.status(self.db, dict(cores="0"))["battery"], dict(pct=70, on_battery=True, eta_min=63))
+        t.ioreg_battery = lambda: self.IOREG % (96, 19, 1555, "Yes", 100)
+        self.assertEqual(self._system_w(), 65)  # on mains: the charger's rating
+        t.ioreg_battery = lambda: ""
+        self.assertIsNone(self._system_w())
+        self.assertIsNone(t.status(self.db, dict(cores="0"))["battery"])
+
+    def test_parse_dvfs(self):
+        pair = lambda f: f.to_bytes(4, "little").hex() + "2a030000"
+        table = lambda n, fs: '    | "voltage-states%d-sram" = <%s>\n' % (n, "".join(map(pair, fs)))
+        m4 = table(1, [1020000, 2592000]) + table(5, [1260000, 4512000]) + table(9, [0, 99999999])  # kHz; 9 is not a CPU
+        self.assertEqual(t.parse_dvfs(m4), 4.512)
+        self.assertEqual(t.parse_dvfs(table(1, [600000000, 2064000000]) + table(5, [600000000, 3204000000])), 3.204)  # M1: Hz
+        self.assertIsNone(t.parse_dvfs(""))
+
+    def test_parse_vm_stat(self):
+        out = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      22680.\n"
+               "Pages active:   461689.\nPages inactive:  458241.\nPages speculative:  3369.\nPages wired down:  201149.\n")
+        self.assertEqual(t.parse_vm_stat(out), (22680 + 458241 + 3369) * 16384 >> 20)
+        self.assertIsNone(t.parse_vm_stat(""))
+        t.vm_stat = lambda: out
+        self.assertEqual(t.status(self.db, dict(cores="0"))["mem_avail_mb"], 7567)
+
+    def test_battery_note(self):
+        bat = lambda **kw: dict(battery=dict(dict(pct=70, on_battery=True, eta_min=63), **kw))
+        self.assertEqual(t.battery_note(bat()), "battery 70%, 1hr 3min")
+        self.assertEqual(t.battery_note(bat(eta_min=45)), "battery 70%, 45min")
+        self.assertEqual(t.battery_note(bat(eta_min=None)), "battery 70%")
+        self.assertEqual(t.battery_note(bat(on_battery=False)), "")
+        self.assertEqual(t.battery_note(dict(battery=None)), "")
+        self.assertEqual(t.battery_note({}), "")  # host not yet upgraded
+        self.assertIn("battery 70%, 1hr 3min, 12W", row(status(power_w=12.0, power_parts=dict(system=12.0), **bat())))
+        self.assertNotIn("battery", row(status(power_w=65.0, power_parts=dict(system=65.0), **bat(on_battery=False))))
 
     def test_power_note(self):
         self.assertEqual(t.power_note(dict(power_w=303.6, power_parts=dict(cpu=65, gpu=238.6))), "304W")

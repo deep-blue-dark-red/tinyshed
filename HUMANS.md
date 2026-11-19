@@ -54,10 +54,11 @@ gpu2          ✓ up      1.2   12%    16/16      57/62G   1.5/4.0G      88~ 12t
 `Load` is the machine-wide 1-minute load average; `CPU%` is the busy percentage of the cores
 tshed owns (`-` until two polls have happened). `Used/Res` is the live RAM of running jobs over
 their combined `-m` limits; `Mem free` is the whole machine's available/total; `Freq` is the mean
-clock of those cores. `Disk free` is free GB on the host's home and `/tmp`; red under 2 GB, which
+clock of those cores (on Apple Silicon the top clock of its fastest cores: macOS hides the live one). `Disk free` is free GB on the host's home and `/tmp`; red under 2 GB, which
 also fires `OnCriticalDisk`. `GPU` is NVIDIA utilization and memory used/total per GPU (`88% 9.1/12G :0`;
 several are separated by `|`). Notes shows watts: CPU plus GPUs, or `gpu 239W` when the CPU's RAPL counters
-are root-only (README, Power, has the one-time fix). A red `CPU%` (>100%) or `Used/Res` (used over reserved) means a limit was
+are root-only (README, Power, has the one-time fix). A Mac laptop on battery says so there:
+`battery 70%, 1hr 3min, 12W` (charge, macOS's estimate of the time left, draw). A red `CPU%` (>100%) or `Used/Res` (used over reserved) means a limit was
 breached — it should not happen, since the watchdog kills jobs that pass their `-m` limit, and the
 reason appears in Notes, which also carries the host's power draw in watts where the OS reports one.
 

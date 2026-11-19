@@ -590,9 +590,13 @@ hooks need something listening: `serve`, the dashboard, or phone-home.
   also shows its index (`88% 9.1/12G :0`); several are separated by `|` (`88% 9.1/12G | 0% 0.3/24G`),
   and the column widens to fit the host with the most. Models, power and what jobs claim (`claimed` share,
   `vram_claimed` MB) per GPU are in `hosts --json`.
-- **`Freq`** is the mean clock of tshed's cores (`-` on Apple Silicon).
+- **`Freq`** is the mean clock of tshed's cores. Apple Silicon hides the live clock: there it is the top
+  clock of the fastest cores (`4.5GHz` on an M4 Pro), a rating rather than a reading.
+- **`Mem free`** on macOS counts free, speculative and inactive pages as available (`vm_stat`).
 - **`Notes`** carries the host's power draw (see Power below), version mismatches (run `tshed install`)
-  and warnings.
+  and warnings. A Mac laptop running on its battery shows `battery 70%, 1hr 3min, 12W`: charge, macOS's own
+  estimate of the time left (absent while it is still estimating) and the discharge rate. On mains nothing is
+  added. `hosts --json` has `battery` (`pct`, `on_battery`, `eta_min`) either way; `null` without a battery.
 - `hosts --json` has all of it.
 
 **Power.** `310W` in Notes is the CPU packages (RAPL) plus the NVIDIA GPUs' board power; where one reading

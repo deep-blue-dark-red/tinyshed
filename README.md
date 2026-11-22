@@ -164,6 +164,8 @@ letting it hang until the timeout. The dashboard shows percent done and an ETA.
 | `wait ID… [-t 2h] [-i 5]` | block until done; exit 0 all done, 1 any failed, 2 timed out. Pulls results of the jobs it waited for |
 | `cancel ID…` · `prio ID N` | |
 | `edit ID [-p N] [-H HOST\|any] [--force]` | change a waiting job: priority, host, or start it now. See [Controlling jobs](#controlling-jobs) |
+| `rebalance [HOST] [CANDIDATE…] [-n] [--json]` | move queued jobs from HOST to K candidate hosts when it reduces overall expected queue completion time |
+| `reallocate [HOST…] [--queued] [--down-after DUR] [-n] [--json]` | move waiting jobs off down hosts to live hosts (on by default after 600s, including queued jobs; configure via `auto_reallocate`, `down_after`, `reallocate_queued` in `config.json`) |
 | `pause ID…` · `resume ID…` | stop a running job and free its cores / continue it when cores are free |
 | **inspecting** | |
 | `where ID [--json]` | what a running job is doing: process tree, bash script lines, python stacks. See [Where is it?](#where-is-it) |
@@ -175,7 +177,7 @@ letting it hang until the timeout. The dashboard shows percent done and an ETA.
 | `progress [DONE/TOTAL\|PCT%] [MESSAGE]` | run inside a job: report a checkpoint. Does nothing outside a job |
 | **server and looks** | |
 | `tshed` / `tui [-i 5]` | the dashboard; while open it is also the server loop |
-| `serve [-i 10]` | the server loop without a screen: delivers jobs, ingests events, pulls results, runs hooks |
+| `serve [-i 10] [--auto-reallocate] [--down-after DUR] [--reallocate-queued]` | the server loop without a screen: delivers jobs, ingests events, pulls results, runs hooks |
 | `theme [NAME] [--contrast N]` · `scheme […]` | color themes and per-role overrides: see [Themes](#themes) |
 | `completion fish\|zsh\|bash` | tab completion, including host names and job ids |
 
@@ -540,7 +542,7 @@ Put a `hooks.py` in `~/.tinyshed/` on the server (runs when the server learns of
 host (runs when the event happens, even while the server is unreachable). Define any of:
 
 `OnJobQueued` `OnJobStart` `OnJobProgress` `OnJobPaused` `OnJobResumed` `OnJobCompletion` `OnJobError`
-`OnJobTimeout` `OnJobOOM` `OnJobStalled` `OnJobLost` `OnJobCancel` `OnJobAdjusted`, `OnJobReleased` `OnHostDown` `OnHostUp` (server),
+`OnJobTimeout` `OnJobOOM` `OnJobStalled` `OnJobLost` `OnJobCancel` `OnJobAdjusted`, `OnJobReleased` `OnJobReallocated` `OnHostDown` `OnHostUp` (server),
 `OnCriticalDisk` (host: `~` or `/tmp` dropped under 2 GB free; `data` maps the low paths to their
 free GB, plus `min_gb`; if the disk is too full to log the event, the host hook still runs with
 `eid` None and the server never hears of it), `OnEvent` (everything).

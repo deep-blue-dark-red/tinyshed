@@ -1977,6 +1977,240 @@ class TestBugFixes(LoopbackHost):
         self.assertIn("__fish_seen_subcommand_from score' -a '(tshed _complete hosts)'", fish)
         self.assertIn("__fish_seen_subcommand_from pause' -a '(tshed _complete active)'", fish)
 
+    def test_move_job_checks_destination_gpus(self):
+        self.db.execute("INSERT INTO hosts(name,dest,seen,status) VALUES('cpuonly','local:/tmp/x',?,?)",
+                        (time.time(), json.dumps(dict(cores=4, free=4, queued_cpus=0, gpu_claimable=[], gpus=[]))))
+        self.db.execute("UPDATE hosts SET seen=?, status=? WHERE name='h1'",
+                        (time.time(), json.dumps(dict(cores=4, free=4, queued_cpus=0, gpu_claimable=[0],
+                                                      gpus=[dict(index=0, mem_total=12000, claimed=0, vram_claimed=0)]))))
+        jid = t.add_job(self.db, dict(name="gjob", cmd="true", gpus=1), host="h1")
+        with self.assertRaisesRegex(t.Fail, "GPU"):
+            t.move_job(self.db, jid, "cpuonly")
+
+    def test_submit_validates_numeric_bounds_and_host_caps_clamps_cpus(self):
+        with mock.patch.dict(os.environ, NO_AGENT):
+            for bad in (["-n", "x", "-c", "0", "--", "true"], ["-n", "x", "-c", "-2", "--", "true"],
+                        ["-n", "x", "-r", "-1", "--", "true"]):
+                with self.assertRaises(t.Fail):
+                    t.submit(self.db, bad)
+        self.db.execute("UPDATE hosts SET seen=?, status=? WHERE name='h1'",
+                        (time.time(), json.dumps(dict(cores=4, free=4, queued_cpus=0))))
+        t.add_job(self.db, dict(name="big", cmd="true", cpus=32), host="h1")
+        self.assertEqual(t.host_caps(self.db)["h1"]["cpu"], 0)  # clamped to 4, not 4 - 32 = -28
+
+    def test_check_cfg_server_reallocate_keys(self):
+        self.assertEqual(t.check_cfg({"auto_reallocate": True, "down_after": 30, "reallocate_queued": False})["down_after"], 30)
+        for bad in ({"auto_reallocate": "yes"}, {"reallocate_queued": 1}, {"down_after": -5}, {"down_after": "nope"}):
+            with self.subTest(cfg=bad), self.assertRaises(t.Fail):
+                t.check_cfg(bad)
+
+
+class TestRebalance(ServerBase):
+    def add_host(self, name, cores=4, free=None, mem_cap=None, gpus=(), cpu_score=None, gpu_score=None, err=None):
+        st = dict(now=time.time(), skew=0, cores=cores, free=cores if free is None else free, queued_cpus=0,
+                  mem_cap_mb=mem_cap, mem_claimed_mb=0, queued_mem_mb=0,
+                  gpu_claimable=[g["index"] for g in gpus], gpus=list(gpus), queued_gpu=[])
+        self.db.execute("INSERT OR REPLACE INTO hosts(name,dest,seen,err,status,cpu_score,gpu_score) VALUES(?,?,?,?,?,?,?)",
+                        (name, "local:/tmp/" + name, time.time(), err, json.dumps(st), cpu_score, gpu_score))
+
+    def add_queued(self, host, name, cpus=4, expect=100, prio=0, gpus=0, vram_mb=0, mem_mb=0, state="queued", sent=1, **kw):
+        jid = t.add_job(self.db, dict(name=name, cmd="true", cpus=cpus, expect=expect, prio=prio, gpus=gpus,
+                                      vram_mb=vram_mb, mem_mb=mem_mb, **kw), host=host)
+        self.db.execute("UPDATE jobs SET state=?, sent=? WHERE id=?", (state, sent, jid))
+        return jid
+
+    def test_rebalance_single_candidate_reduces_makespan(self):
+        self.add_host("a", cores=4)
+        self.add_host("b", cores=4)
+        for i in range(3):
+            self.add_queued("a", "j%d" % i, cpus=4, expect=100, prio=3 - i)
+        plan = t.plan_rebalance(self.db, "a", ["b"])
+        self.assertEqual(plan["before"], {"a": 300.0, "b": 0.0})
+        self.assertEqual(plan["after"], {"a": 200.0, "b": 100.0})
+        self.assertEqual(len(plan["moves"]), 1)
+        self.assertEqual(plan["moves"][0]["name"], "j2")  # lowest priority moved first
+        self.assertEqual(plan["moves"][0]["to_host"], "b")
+
+    def test_rebalance_k_candidates(self):
+        self.add_host("a", cores=4)
+        self.add_host("b", cores=4)
+        self.add_host("c", cores=4)
+        for i in range(4):
+            self.add_queued("a", "j%d" % i, cpus=4, expect=100)
+        plan = t.plan_rebalance(self.db, "a", ["b", "c"])
+        self.assertEqual(plan["before"], {"a": 400.0, "b": 0.0, "c": 0.0})
+        self.assertEqual(plan["after"], {"a": 200.0, "b": 100.0, "c": 100.0})
+        self.assertEqual(len(plan["moves"]), 2)
+        self.assertEqual({m["to_host"] for m in plan["moves"]}, {"b", "c"})
+
+    def test_rebalance_noop_when_no_improvement(self):
+        self.add_host("a", cores=8)
+        self.add_host("b", cores=4)
+        # 2x 4-core jobs run in parallel on 8-core host a -> 100s; moving 1 to b still leaves max=100s
+        self.add_queued("a", "j0", cpus=4, expect=100)
+        self.add_queued("a", "j1", cpus=4, expect=100)
+        plan = t.plan_rebalance(self.db, "a", ["b"])
+        self.assertEqual(plan["moves"], [])
+        self.assertEqual(plan["before"], {"a": 100.0, "b": 0.0})
+
+    def test_rebalance_multi_job_wave_reduction(self):
+        self.add_host("a", cores=8)
+        self.add_host("b", cores=8)
+        # 4x 4-core jobs on 8-core host a = 2 waves (200s); moving 2 to b drops both to 1 wave (100s)
+        for i in range(4):
+            self.add_queued("a", "j%d" % i, cpus=4, expect=100)
+        plan = t.plan_rebalance(self.db, "a", ["b"])
+        self.assertEqual(plan["before"], {"a": 200.0, "b": 0.0})
+        self.assertEqual(plan["after"], {"a": 100.0, "b": 100.0})
+        self.assertEqual(len(plan["moves"]), 2)
+
+    def test_rebalance_respects_running_job_remaining_and_gpu_eligibility(self):
+        gpu0 = dict(index=0, mem_total=12000, claimed=0, vram_claimed=0)
+        self.add_host("a", cores=4, gpus=[gpu0])
+        self.add_host("cpu_b", cores=4)
+        self.add_host("gpu_c", cores=4, gpus=[gpu0])
+        # running job on a with 100s left, plus 2 queued GPU jobs of 100s each -> a takes 300s
+        now = time.time()
+        r_id = t.add_job(self.db, dict(name="run", cmd="true", cpus=4, gpus=1, expect=200), host="a")
+        rj = dict(t.unpack(self.db.execute("SELECT j FROM jobs WHERE id=?", (r_id,)).fetchone()["j"]),
+                  started=now - 100, cores="0,1,2,3", gpu=json.dumps([[0, 1.0, 12000]]))
+        self.db.execute("UPDATE jobs SET state='running', sent=1, j=? WHERE id=?", (t.pack(rj), r_id))
+        self.add_queued("a", "g1", cpus=2, gpus=1, expect=100)
+        self.add_queued("a", "g2", cpus=2, gpus=1, expect=100)
+        plan = t.plan_rebalance(self.db, "a", ["cpu_b", "gpu_c"])
+        self.assertEqual(len(plan["moves"]), 1)
+        self.assertEqual(plan["moves"][0]["to_host"], "gpu_c")  # never cpu_b
+        self.assertEqual(plan["after"]["a"], 200.0)
+        self.assertEqual(plan["after"]["gpu_c"], 100.0)
+
+    def test_rebalance_score_aware_speedup(self):
+        self.add_host("slow", cores=4, cpu_score=10.0)
+        self.add_host("fast", cores=4, cpu_score=20.0)
+        self.add_queued("slow", "j0", cpus=4, expect=200)
+        plan = t.plan_rebalance(self.db, "slow", ["fast"])
+        self.assertEqual(plan["before"], {"slow": 200.0, "fast": 0.0})
+        self.assertEqual(plan["after"], {"slow": 0.0, "fast": 100.0})
+        self.assertEqual(len(plan["moves"]), 1)
+
+    def test_rebalance_executes_moves_and_dry_run(self):
+        self.add_host("a", cores=4)
+        self.add_host("b", cores=4)
+        j0 = self.add_queued("a", "j0", cpus=4, expect=100, state="pending", sent=0)
+        j1 = self.add_queued("a", "j1", cpus=4, expect=100, state="pending", sent=0)
+        dry = t.rebalance(self.db, "a", ["b"], dry_run=True)
+        self.assertEqual(len(dry["moves"]), 1)
+        self.assertEqual(dry["moved"], [])
+        self.assertEqual(self.db.execute("SELECT host FROM jobs WHERE id=?", (j1,)).fetchone()[0], "a")
+        synced = []
+        with mock.patch.object(t, "sync_host", lambda h, extra=None: synced.append(h) or {}):
+            res = t.rebalance(self.db, "a", ["b"], dry_run=False)
+        self.assertEqual(len(res["moved"]), 1)
+        self.assertEqual(self.db.execute("SELECT host FROM jobs WHERE id=?", (j1,)).fetchone()[0], "b")
+        self.assertEqual(self.db.execute("SELECT host FROM jobs WHERE id=?", (j0,)).fetchone()[0], "a")
+        self.assertIn("b", synced)
+
+
+class TestReallocateDown(LoopbackHost):
+    def add_live_host(self, name, cores=4):
+        st = dict(now=time.time(), skew=0, cores=cores, free=cores, queued_cpus=0,
+                  mem_cap_mb=16384, mem_claimed_mb=0, queued_mem_mb=0, gpu_claimable=[], gpus=[], queued_gpu=[])
+        self.db.execute("INSERT OR REPLACE INTO hosts(name,dest,seen,err,down_since,status) VALUES(?,?,?,NULL,NULL,?)",
+                        (name, "local:/tmp/" + name, time.time(), json.dumps(st)))
+
+    def test_down_since_set_on_failure_and_cleared_on_recovery(self):
+        with mock.patch.object(t, "remote", side_effect=t.Unreached("Connection refused")):
+            self.assertIsNone(t.sync_host("h1"))
+        row = self.db.execute("SELECT err, down_since FROM hosts WHERE name='h1'").fetchone()
+        self.assertIsNotNone(row["err"])
+        self.assertIsNotNone(row["down_since"])
+        self.assertIn("host_down", self.kinds())
+        t.sync_host("h1")
+        row = self.db.execute("SELECT err, down_since FROM hosts WHERE name='h1'").fetchone()
+        self.assertIsNone(row["err"])
+        self.assertIsNone(row["down_since"])
+        self.assertIn("host_up", self.kinds())
+
+    def test_reallocate_down_unpins_pending_and_respects_down_after(self):
+        self.add_live_host("h2", cores=4)
+        self.db.execute("UPDATE hosts SET err='down', down_since=? WHERE name='h1'", (time.time() - 10,))
+        jid = t.add_job(self.db, dict(name="p1", cmd="true", cpus=2), host="h1")
+        # within grace period -> nothing happens
+        acts, touched = t.reallocate_down(self.db, down_after=60)
+        self.assertEqual(acts, [])
+        self.assertEqual(self.db.execute("SELECT host FROM jobs WHERE id=?", (jid,)).fetchone()[0], "h1")
+        # past grace period -> unpinned and dispatched to h2
+        acts, touched = t.reallocate_down(self.db, down_after=5)
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0]["id"], jid)
+        self.assertEqual(acts[0]["to_host"], "h2")
+        self.assertEqual(touched, {"h2"})
+        self.assertEqual(self.db.execute("SELECT host FROM jobs WHERE id=?", (jid,)).fetchone()[0], "h2")
+        self.assertIn("reallocated", self.kinds())
+
+    def test_reallocate_down_queued_replaces_and_repoints_held_children(self):
+        self.add_live_host("h2", cores=4)
+        jid = t.add_job(self.db, dict(name="q1", cmd="true", cpus=2), host="h1")
+        child = t.add_job(self.db, dict(name="child", cmd="true", cpus=1), host="h2", parents=[jid])
+        t.sync_host("h1")  # delivers jid to h1 (sent=1, state=queued)
+        self.db.execute("UPDATE hosts SET err='down', down_since=? WHERE name='h1'", (time.time() - 120,))
+        # default include_queued=False leaves sent=1 queued job untouched
+        acts, _ = t.reallocate_down(self.db, down_after=60, include_queued=False)
+        self.assertEqual(acts, [])
+        # include_queued=True replaces it on h2, marks old id cancel=1, and repoints child's parent
+        acts, touched = t.reallocate_down(self.db, down_after=60, include_queued=True)
+        self.assertEqual(len(acts), 1)
+        new_id = acts[0]["new_id"]
+        self.assertNotEqual(new_id, jid)
+        self.assertEqual(acts[0]["to_host"], "h2")
+        self.assertEqual(self.db.execute("SELECT cancel FROM jobs WHERE id=?", (jid,)).fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT host, state FROM jobs WHERE id=?", (new_id,)).fetchone()[:], ("h2", "pending"))
+        self.assertEqual(json.loads(self.db.execute("SELECT parents FROM jobs WHERE id=?", (child,)).fetchone()[0]), [new_id])
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE id=?", (child,)).fetchone()[0], "held")
+
+    def test_sync_all_auto_reallocate_from_config(self):
+        self.add_live_host("h2", cores=4)
+        self.cfg({"name": "server", "auto_reallocate": True, "down_after": 0})
+        jid = t.add_job(self.db, dict(name="auto1", cmd="true", cpus=2), host="h1")
+        h1_dest = self.db.execute("SELECT dest FROM hosts WHERE name='h1'").fetchone()[0]
+
+        def fake_remote(dest, args, input=None, timeout=45, pre=""):
+            if dest == h1_dest:
+                raise t.Unreached("Connection refused")
+            return json.dumps(dict(ok=True, host="h2", epoch="e2", events=[],
+                                   status=dict(now=time.time(), cores=4, free=4, queued_cpus=0, mem_cap_mb=16384,
+                                               mem_claimed_mb=0, queued_mem_mb=0, gpu_claimable=[], gpus=[], queued_gpu=[])))
+
+        with mock.patch.object(t, "remote", fake_remote), \
+             mock.patch.object(t, "par", lambda fn, items: [fn(i) for i in items]):
+            t.sync_all()
+        self.assertEqual(self.db.execute("SELECT host, sent FROM jobs WHERE id=?", (jid,)).fetchone()[:], ("h2", 1))
+        self.assertIn("reallocated", self.kinds())
+
+    def test_auto_reallocate_defaults_enabled_after_600s_with_queued(self):
+        self.add_live_host("h2", cores=4)
+        self.cfg({"name": "server"})  # no auto_reallocate keys -> defaults: True, down_after=600, reallocate_queued=True
+        jid = t.add_job(self.db, dict(name="qdef", cmd="true", cpus=2), host="h1")
+        t.sync_host("h1")  # delivered to h1 (state=queued, sent=1)
+        h1_dest = self.db.execute("SELECT dest FROM hosts WHERE name='h1'").fetchone()[0]
+        # down for 601s -> default auto-reallocate replaces queued job onto h2
+        self.db.execute("UPDATE hosts SET err='down', down_since=? WHERE name='h1'", (time.time() - 601,))
+
+        def fake_remote(dest, args, input=None, timeout=45, pre=""):
+            if dest == h1_dest:
+                raise t.Unreached("Connection refused")
+            return json.dumps(dict(ok=True, host="h2", epoch="e2", events=[],
+                                   status=dict(now=time.time(), cores=4, free=4, queued_cpus=0, mem_cap_mb=16384,
+                                               mem_claimed_mb=0, queued_mem_mb=0, gpu_claimable=[], gpus=[], queued_gpu=[])))
+
+        with mock.patch.object(t, "remote", fake_remote), \
+             mock.patch.object(t, "par", lambda fn, items: [fn(i) for i in items]):
+            t.sync_all()
+        self.assertEqual(self.db.execute("SELECT cancel FROM jobs WHERE id=?", (jid,)).fetchone()[0], 1)
+        rep = self.db.execute("SELECT id, host, sent FROM jobs WHERE id!=?", (jid,)).fetchone()
+        self.assertIsNotNone(rep)
+        self.assertEqual((rep["host"], rep["sent"]), ("h2", 1))
+        self.assertIn("reallocated", self.kinds())
+
 
 if __name__ == "__main__":
     unittest.main()

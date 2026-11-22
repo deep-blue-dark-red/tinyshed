@@ -90,7 +90,9 @@ tshed checkout ID [DIR] | --diff [--stat]
 tshed pause ID... / tshed resume ID...   # SIGSTOP + release cores / continue once cores are free
 tshed cancel ID...            tshed prio ID N
 tshed edit ID [-p N] [-H HOST|any] [--force]   # waiting jobs only: re-prioritise, move, start now
-tshed config [--host HOST]    # show config.json (cores, name, home, gpus, mem, slack)
+tshed rebalance [HOST] [CANDIDATE...] [-n] [--json]   # move queued jobs off HOST to candidates to reduce completion time
+tshed reallocate [HOST...] [--queued] [--down-after DUR] [-n] [--json]   # move waiting jobs off down hosts to live hosts
+tshed config [--host HOST]    # show config.json (cores, name, home, gpus, mem, slack; server defaults: auto_reallocate=true, down_after=600, reallocate_queued=true)
 tshed score                   # hosts' CPU/GPU scores: the order host-less jobs try them in
 ```
 

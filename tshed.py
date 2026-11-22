@@ -20,7 +20,7 @@ Progress checkpoints: a job writes `DONE/TOTAL message` to $TINYSHED_PROGRESS (o
 
 Callbacks: put functions in ~/.tinyshed/hooks.py (server and/or host), each taking one event dict:
   OnJobQueued OnJobStart OnJobCompletion OnJobError OnJobTimeout OnJobOOM OnJobStalled OnJobLost OnJobCancel
-  OnJobProgress OnJobPaused OnJobResumed OnJobAdjusted OnJobReleased  OnCriticalDisk (~ or /tmp under 2G free)
+  OnJobProgress OnJobPaused OnJobResumed OnJobAdjusted OnJobReleased OnJobReallocated  OnCriticalDisk (~ or /tmp under 2G free)
   OnHostDown OnHostUp (server only)   OnEvent (everything)
 """
 import argparse, bisect, contextlib, fcntl, glob, importlib, io, json, math, os, re, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, traceback, uuid
@@ -35,7 +35,7 @@ HOOKS = {"queued": "OnJobQueued", "start": "OnJobStart", "done": "OnJobCompletio
          "timeout": "OnJobTimeout", "oom": "OnJobOOM", "stalled": "OnJobStalled", "lost": "OnJobLost", "cancelled": "OnJobCancel",
          "progress": "OnJobProgress", "paused": "OnJobPaused", "resumed": "OnJobResumed", "host_down": "OnHostDown",
          "host_up": "OnHostUp", "critical_disk": "OnCriticalDisk", "adjust": "OnJobAdjusted",
-         "released": "OnJobReleased"}
+         "released": "OnJobReleased", "reallocated": "OnJobReallocated"}
 # job fields that travel server -> host, with defaults
 # stall: None = derived from expect once the job reports a total, 0 = off
 # gpus: GPUs claimed (a share of one below 1, else a whole count); vram_mb: per GPU, 0 = the claimed share of its memory
@@ -557,9 +557,20 @@ def check_cfg(cfg):
     """Reject a config that would break the agent before it reaches disk."""
     if not isinstance(cfg, dict):
         raise Fail("config must be a JSON object")
+    def _bool(k):
+        if k in cfg and not isinstance(cfg[k], bool):
+            raise ValueError("must be true or false")
+    def _down_after(c):
+        if c.get("down_after") is not None:
+            v = float(c["down_after"])
+            if not math.isfinite(v) or v < 0:
+                raise ValueError("must be >= 0")
     for key, check in (("cores", lambda c: host_cores(c) or (_ for _ in ()).throw(ValueError("no cores"))),
                        ("gpus", lambda c: c.get("gpus") and parse_cores(c["gpus"])),
-                       ("mem", lambda c: c.get("mem") and size(c["mem"])), ("slack", slack)):
+                       ("mem", lambda c: c.get("mem") and size(c["mem"])), ("slack", slack),
+                       ("auto_reallocate", lambda c: _bool("auto_reallocate")),
+                       ("reallocate_queued", lambda c: _bool("reallocate_queued")),
+                       ("down_after", _down_after)):
         try:
             check(cfg)
         except (AttributeError, TypeError, ValueError) as e:
@@ -584,7 +595,8 @@ def edit_cfg(cfg, label, put, run=subprocess.call):
     fd, path = tempfile.mkstemp(prefix="tshed-config-", suffix=".json")
     with os.fdopen(fd, "w") as f:
         f.write("// tshed config - edit and save; // lines are ignored\n"
-                "// keys: name, cores (e.g. \"0-15\"), home ({\"dest\",\"cmd\"} or null), gpus (\"0-1\"), mem (\"120G\"), slack (0.2)\n")
+                "// host keys: name, cores (e.g. \"0-15\"), home ({\"dest\",\"cmd\"} or null), gpus (\"0-1\"), mem (\"120G\"), slack (0.2)\n"
+                "// server keys: auto_reallocate (bool, default true), down_after (seconds, default 600), reallocate_queued (bool, default true)\n")
         json.dump(cfg, f, indent=2, sort_keys=True)
         f.write("\n")
     with open(path) as f:
@@ -2264,7 +2276,7 @@ def teardown(a):
 
 SERVER_SCHEMA = """
 CREATE TABLE IF NOT EXISTS hosts(name TEXT PRIMARY KEY, dest TEXT, epoch TEXT, cursor INT DEFAULT 0,
-  seen REAL DEFAULT 0, err TEXT, status TEXT, cpu_score REAL, gpu_score REAL, score_src TEXT);
+  seen REAL DEFAULT 0, err TEXT, status TEXT, cpu_score REAL, gpu_score REAL, score_src TEXT, down_since REAL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, host TEXT, prio INT, state TEXT, created REAL,
   sent INT DEFAULT 0, cancel INT DEFAULT 0, eid INT DEFAULT 0, j TEXT, stage TEXT, rev INT DEFAULT 0,
   tried INT DEFAULT 0, gen INT DEFAULT 0, parents TEXT);
@@ -2301,7 +2313,8 @@ def sdb():
                 if "duplicate" not in str(e):
                     raise
     have = {r[1] for r in db.execute("PRAGMA table_info(hosts)")}
-    for col, decl in (("cpu_score", "REAL"), ("gpu_score", "REAL"), ("score_src", "TEXT")):  # servers before host scores
+    for col, decl in (("cpu_score", "REAL"), ("gpu_score", "REAL"), ("score_src", "TEXT"),  # servers before host scores
+                      ("down_since", "REAL")):  # when the host became unreachable (for auto-reallocate)
         if col not in have:
             try:
                 db.execute("ALTER TABLE hosts ADD COLUMN %s %s" % (col, decl))
@@ -2439,10 +2452,11 @@ def _sync_host(db, name, extra):
             for jid, gen in first:
                 db.execute("UPDATE jobs SET tried=0 WHERE id=? AND host=? AND gen=? AND sent=0 AND tried=1", (jid, name, gen))
         err = str(e)[:200] or type(e).__name__
-        went_down = db.execute("UPDATE hosts SET err=? WHERE name=? AND err IS NULL", (err, name)).rowcount
-        db.execute("UPDATE hosts SET err=? WHERE name=?", (err, name))
+        now = time.time()
+        went_down = db.execute("UPDATE hosts SET err=?, down_since=coalesce(down_since, ?) WHERE name=? AND err IS NULL", (err, now, name)).rowcount
+        db.execute("UPDATE hosts SET err=?, down_since=coalesce(down_since, ?) WHERE name=?", (err, now, name))
         if went_down:
-            fire(dict(host=name, job=None, kind="host_down", ts=time.time(), data=dict(err=err)))
+            fire(dict(host=name, job=None, kind="host_down", ts=now, data=dict(err=err)))
         return None
     for j in submit:  # only if it is still the assignment that was sent (a move or cancel may have happened meanwhile)
         db.execute("UPDATE jobs SET sent=1, state=CASE WHEN state='pending' THEN 'queued' ELSE state END WHERE id=? AND host=? AND gen=? AND cancel=0",
@@ -2461,9 +2475,9 @@ def _sync_host(db, name, extra):
     if gone:
         release_held(db)
     st = dict(res["status"], skew=res["status"]["now"] - time.time())
-    came_up = db.execute("UPDATE hosts SET seen=?, err=NULL, status=? WHERE name=? AND err IS NOT NULL", (time.time(), json.dumps(st), name)).rowcount
+    came_up = db.execute("UPDATE hosts SET seen=?, err=NULL, down_since=NULL, status=? WHERE name=? AND err IS NOT NULL", (time.time(), json.dumps(st), name)).rowcount
     if not came_up:
-        db.execute("UPDATE hosts SET seen=?, err=NULL, status=? WHERE name=?", (time.time(), json.dumps(st), name))
+        db.execute("UPDATE hosts SET seen=?, err=NULL, down_since=NULL, status=? WHERE name=?", (time.time(), json.dumps(st), name))
     if came_up:
         fire(dict(host=name, job=None, kind="host_up", ts=time.time(), data=st))
     return res
@@ -2496,7 +2510,7 @@ def host_caps(db):
                 gfree[g["index"]] = [1.0 - (g.get("claimed") or 0), total - (g.get("vram_claimed") or 0), total]
         cap = s.get("mem_cap_mb")
         c = caps[h["name"]] = dict(
-            cpu=s["free"] - s["queued_cpus"] - sum(j.get("cpus", 1) for j in unsent), cores=s["cores"], ngpu=len(claimable), mem_cap=cap,
+            cpu=s["free"] - s["queued_cpus"] - sum(min(max(1, j.get("cpus", 1)), s["cores"]) for j in unsent), cores=s["cores"], ngpu=len(claimable), mem_cap=cap,
             cpu_score=h["cpu_score"], gpu_score=h["gpu_score"], gfree=gfree, gpu_blocked=False,
             mem=cap - s.get("mem_claimed_mb", 0) - s.get("queued_mem_mb", 0) - sum(min(j.get("mem_mb") or 0, cap) for j in unsent) if cap else None)
         # its queue first (in its own order), then what is on its way: each takes its GPUs, or blocks the rest
@@ -2563,6 +2577,12 @@ def par(fn, items):
         t.join()
 
 
+AUTO_REALLOCATE = None  # optional runtime override (e.g. `tshed serve --auto-reallocate`): dict(down_after, include_queued) or False
+AUTO_REALLOCATE_DEFAULT = True
+DOWN_AFTER_DEFAULT = 600.0  # seconds a host must stay down before auto-reallocation triggers
+REALLOCATE_QUEUED_DEFAULT = True
+
+
 def sync_all():
     with contextlib.closing(sdb()) as db:
         held_before = {r[0] for r in db.execute("SELECT id FROM jobs WHERE state='held'")}
@@ -2571,7 +2591,16 @@ def sync_all():
         released_hosts = ({r[0] for r in db.execute(
             "SELECT host FROM jobs WHERE id IN (%s) AND host IS NOT NULL AND state='pending' AND sent=0 AND cancel=0"
             % ",".join("?" * len(held_before)), tuple(held_before))} if held_before else set())
-        par(sync_host, dispatch(db) | released_hosts)
+        realloc_hosts = set()
+        ar = AUTO_REALLOCATE
+        if ar is None:
+            cfg = load_cfg()
+            if cfg.get("auto_reallocate", AUTO_REALLOCATE_DEFAULT):
+                ar = dict(down_after=float(cfg.get("down_after", DOWN_AFTER_DEFAULT)),
+                          include_queued=bool(cfg.get("reallocate_queued", REALLOCATE_QUEUED_DEFAULT)))
+        if ar:
+            _, realloc_hosts = reallocate_down(db, down_after=ar["down_after"], include_queued=ar["include_queued"])
+        par(sync_host, dispatch(db) | released_hosts | realloc_hosts)
 
 
 # ── file staging (--git / --push before a job starts, --pull after it ends). The server does all copying:
@@ -3235,6 +3264,12 @@ def submit(db, argv, stage_now=False):
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     if not cmd:
         raise Fail("no command given")
+    if a.cpus < 1:
+        raise Fail("--cpus must be at least 1")
+    if a.retries < 0:
+        raise Fail("--retries must be at least 0")
+    if a.mem < 0 or a.expect < 0 or a.timeout < 0:
+        raise Fail("--mem, --expect and --timeout must be non-negative")
     if a.stall_on_log and not a.stall:
         raise Fail("--stall-on-log needs --stall DURATION")
     if a.vram and not a.gpus:
@@ -3371,6 +3406,10 @@ def move_job(db, jid, host):
     r = waiting_job(db, jid, "moved")
     if host and not db.execute("SELECT 1 FROM hosts WHERE name=?", (host,)).fetchone():
         raise Fail("unknown host %r (see: tshed hosts)" % host)
+    if host:
+        g = unpack(r["j"]).get("gpus") or 0
+        if g:
+            check_gpus(db, host, g)
     if r["host"] == host:
         return
     for _ in range(3):
@@ -3470,6 +3509,343 @@ def pause_jobs(db, ids, resume=False):
             out.update({jid: str(e) for jid in by_host[host]})
     par(one, list(by_host))
     return out
+
+
+DEFAULT_EXPECT = 300.0  # fallback expected runtime (s) when a job has no -x, no history and no timeout
+
+
+def job_medians(db):
+    """{job name: median runtime in seconds} from completed runs in server.db."""
+    times: dict[str, list[float]] = {}
+    for r in db.execute("SELECT id, j FROM jobs WHERE state='done'"):
+        b = _blob(r)
+        if b.get("name") and b.get("started") and b.get("ended"):
+            dt = b["ended"] - b["started"] - (b.get("paused_s") or 0)
+            if dt > 0:
+                times.setdefault(b["name"], []).append(dt)
+    return {k: sorted(v)[len(v) // 2] for k, v in times.items()}
+
+
+def expected_runtime(j, medians=None):
+    """Expected total runtime (s) of a job: -x, else historical median for its name, else timeout/2, else DEFAULT_EXPECT."""
+    if j.get("expect") and j["expect"] > 0:
+        return float(j["expect"])
+    if medians and j.get("name") in medians:
+        return float(medians[j["name"]])
+    if j.get("timeout") and j["timeout"] > 0:
+        return float(j["timeout"]) / 2.0
+    return DEFAULT_EXPECT
+
+
+def remaining_runtime(j, medians=None):
+    """Estimated remaining seconds for a running/paused job: progress ETA if available, else max(0, expected - elapsed)."""
+    _, left = job_progress(j)
+    if left is not None:
+        return max(0.0, float(left))
+    return max(0.0, expected_runtime(j, medians) - max(0.0, float(j.get("t") or 0.0)))
+
+
+def host_model(h):
+    """Resource model of a live host row (as load_hosts returns) for queue completion time simulation."""
+    s = h["s"]
+    claimable = set(s.get("gpu_claimable") or ())
+    gpu_totals = {}
+    for g in s.get("gpus") or ():
+        if g.get("index") in claimable:
+            gpu_totals[g["index"]] = g.get("mem_total") or VRAM_UNKNOWN
+    for idx in claimable:
+        gpu_totals.setdefault(idx, VRAM_UNKNOWN)
+    return dict(name=h["name"], cores=max(1, int(s.get("cores") or 1)), mem_cap=s.get("mem_cap_mb"),
+                gpu_totals=gpu_totals, cpu_score=h["cpu_score"], gpu_score=h["gpu_score"])
+
+
+def host_can_run(hinfo, j):
+    """True if a host has enough total GPUs, per-GPU VRAM and RAM capacity to ever run job j."""
+    g = j.get("gpus") or 0
+    if g:
+        need_g = 1 if g < 1 else int(round(g))
+        if len(hinfo["gpu_totals"]) < need_g:
+            return False
+        vram = j.get("vram_mb") or 0
+        if vram and sum(1 for tot in hinfo["gpu_totals"].values() if tot >= vram) < need_g:
+            return False
+    mem = j.get("mem_mb") or 0
+    if mem and hinfo["mem_cap"] and mem > hinfo["mem_cap"]:
+        return False
+    return True
+
+
+def scaled_duration(j, src_info, dst_info, medians=None):
+    """Expected runtime of queued job j on dst_info, scaled by host score ratio when both hosts are scored."""
+    base = expected_runtime(j, medians)
+    if src_info and dst_info and src_info["name"] != dst_info["name"]:
+        key = "gpu_score" if j.get("gpus") else "cpu_score"
+        sc_a, sc_b = src_info.get(key), dst_info.get(key)
+        if sc_a and sc_b and sc_a > 0 and sc_b > 0:
+            return base * (sc_a / sc_b)
+    return base
+
+
+def queue_completion_time(hinfo, running, queued, dur_fn):
+    """Simulate tshed's strict-priority scheduler on one host from t=0 to estimate queue completion time (makespan, s).
+    running: active ('running'/'paused') jobs already on the host; queued: waiting ('queued'/'pending') jobs."""
+    cores_tot, mem_cap = hinfo["cores"], hinfo["mem_cap"]
+    free_cores = cores_tot
+    free_mem = mem_cap
+    gfree = {i: [1.0, tot, tot] for i, tot in hinfo["gpu_totals"].items()}
+    active = []  # [finish_t, cores_held, mem_held, gpu_held]
+    for j in running:
+        rem = j["_rem"]
+        c_held = 0 if j["state"] == "paused" else (len(parse_cores(j["cores"])) if j.get("cores") else min(max(1, j.get("cpus") or 1), cores_tot))
+        m_held = min(j.get("mem_claim") or j.get("mem_mb") or 0, mem_cap) if mem_cap else 0
+        g_held = json.loads(j["gpu"]) if j.get("gpu") else []
+        active.append([rem, c_held, m_held, g_held])
+        free_cores = max(0, free_cores - c_held)
+        if free_mem is not None:
+            free_mem = max(0, free_mem - m_held)
+        for gi, sh, vr in g_held:
+            if gi in gfree:
+                gfree[gi][0] = max(0.0, gfree[gi][0] - sh)
+                gfree[gi][1] = max(0, gfree[gi][1] - vr)
+    t = 0.0
+    makespan = max((a[0] for a in active), default=0.0)
+    pending_q = sorted(queued, key=lambda j: (-int(bool(j.get("force"))), -j["prio"], j["created"], j["id"]))
+    while pending_q:
+        avail_c, avail_m = free_cores, free_mem
+        avail_g = {i: list(v) for i, v in gfree.items()}
+        gpu_blocked, next_q = False, []
+        for j in pending_q:
+            need_c = min(max(1, j.get("cpus") or 1), cores_tot)
+            need_m = min(j.get("mem_mb") or 0, mem_cap) if mem_cap else 0
+            g = j.get("gpus") or 0
+            gpu = None
+            if g:
+                if not avail_g or (g >= 1 and int(round(g)) > len(avail_g)):
+                    continue  # unrunnable here: schedule() skips it without holding resources back
+                if not gpu_blocked:
+                    gpu = fit_gpus(g, j.get("vram_mb") or 0, avail_g)
+            fits = need_c <= avail_c and (avail_m is None or need_m <= avail_m) and (not g or gpu is not None)
+            if fits:
+                ft = t + max(0.0, dur_fn(j))
+                active.append([ft, need_c, need_m, gpu or []])
+                free_cores -= need_c
+                avail_c -= need_c
+                if free_mem is not None:
+                    free_mem -= need_m
+                    avail_m -= need_m
+                if gpu:
+                    take_gpus(gfree, gpu)
+                    take_gpus(avail_g, gpu)
+                makespan = max(makespan, ft)
+            else:
+                avail_c = max(0, avail_c - need_c)
+                if avail_m is not None:
+                    avail_m = max(0, avail_m - need_m)
+                if gpu:
+                    take_gpus(avail_g, gpu)
+                elif g:
+                    gpu_blocked = True
+                next_q.append(j)
+        pending_q = next_q
+        if not pending_q or not active:
+            break
+        t = min(a[0] for a in active)
+        stay = []
+        for a in active:
+            if a[0] <= t + 1e-9:
+                free_cores = min(cores_tot, free_cores + a[1])
+                if free_mem is not None:
+                    free_mem = min(mem_cap, free_mem + a[2])
+                for gi, sh, vr in a[3]:
+                    if gi in gfree:
+                        gfree[gi][0] = min(1.0, gfree[gi][0] + sh)
+                        gfree[gi][1] = min(gfree[gi][2], gfree[gi][1] + vr)
+            else:
+                stay.append(a)
+        active = stay
+    return makespan
+
+
+def plan_rebalance(db, source=None, candidates=None):
+    """Compute a rebalancing plan moving queued jobs from source host A to K>=1 candidate hosts when doing so
+    strictly reduces the overall expected queue completion time (makespan) across the involved queues."""
+    hosts = load_hosts(db)
+    by_name = {h["name"]: h for h in hosts}
+    live = {h["name"]: host_model(h) for h in hosts if not h["err"] and h["s"]}
+    if source is not None:
+        if source not in by_name:
+            raise Fail("unknown host %r (see: tshed hosts)" % source)
+        if source not in live:
+            raise Fail("host %s is down or has no status yet" % source)
+    if candidates:
+        cands = []
+        for c in candidates:
+            if c not in by_name:
+                raise Fail("unknown host %r (see: tshed hosts)" % c)
+            if c not in live:
+                raise Fail("candidate host %s is down or has no status yet" % c)
+            if c == source:
+                raise Fail("candidate host %s cannot be the source host" % c)
+            if c not in cands:
+                cands.append(c)
+    else:
+        cands = None
+    clocks = host_clocks(hosts)
+    medians = job_medians(db)
+    running: dict[str, list] = {h: [] for h in live}
+    queued: dict[str, list] = {h: [] for h in live}
+    for r in db.execute("SELECT * FROM jobs WHERE host IS NOT NULL AND cancel=0 AND state IN ('running','paused','queued','pending')"):
+        if r["host"] not in live:
+            continue
+        j = job_times(job_row(r, _blob(r)), clocks)
+        j["_src"] = r["host"]
+        if j["state"] in ("running", "paused"):
+            j["_rem"] = remaining_runtime(j, medians)
+            running[r["host"]].append(j)
+        else:
+            queued[r["host"]].append(j)
+    sim = lambda h, q: queue_completion_time(live[h], running[h], q, lambda j: scaled_duration(j, live.get(j["_src"]), live[h], medians))
+    if source is None:
+        with_q = [h for h in live if queued[h]]
+        all_t = {h: round(sim(h, queued[h]), 1) for h in live}
+        if not with_q:
+            return dict(source=None, candidates=sorted(live), before=all_t, after=dict(all_t), moves=[])
+        source = max(with_q, key=lambda h: (all_t[h], len(queued[h]), h))
+    if cands is None:
+        cands = sorted(h for h in live if h != source)
+    if not cands:
+        raise Fail("rebalance needs at least one live candidate host")
+    involved = [source] + cands
+    before = {h: sim(h, queued[h]) for h in involved}
+    active_cands = [c for c in cands if before[c] < before[source] - 1.0]
+    if not queued[source] or not active_cands:
+        r_before = {h: round(v, 1) for h, v in before.items()}
+        return dict(source=source, candidates=cands, before=r_before, after=dict(r_before), moves=[])
+    group = [source] + active_cands
+    q_map = {h: list(queued[h]) for h in group}
+    cur_t = {h: before[h] for h in group}
+    best_max = before[source]
+    best_moves: list[dict] = []
+    best_t = dict(before)
+    moves: list[dict] = []
+    while q_map[source]:
+        pick = None
+        for idx, j in enumerate(q_map[source]):
+            q_src = q_map[source][:idx] + q_map[source][idx + 1:]
+            ta = sim(source, q_src)
+            for target in active_cands:
+                if not host_can_run(live[target], j):
+                    continue
+                tb = sim(target, q_map[target] + [j])
+                if tb >= best_max - 1.0:  # cannot improve makespan if target already hits or exceeds best_max
+                    continue
+                other_max = max((cur_t[h] for h in group if h not in (source, target)), default=0.0)
+                new_max = max(ta, tb, other_max)
+                new_sum = sum(cur_t[h] for h in group if h not in (source, target)) + ta + tb
+                key = (new_max, ta, tb, new_sum, j["prio"], -j["created"], j["id"])
+                if pick is None or key < pick[0]:
+                    pick = (key, idx, j, target, ta, tb, new_max)
+        if pick is None:
+            break
+        _, idx, j, target, ta, tb, new_max = pick
+        q_map[source].pop(idx)
+        q_map[target].append(j)
+        cur_t[source], cur_t[target] = ta, tb
+        moves.append(dict(id=j["id"], name=j.get("name"), from_host=source, to_host=target,
+                          expect=round(scaled_duration(j, live[source], live[target], medians), 1)))
+        if new_max < best_max - 1.0:
+            best_max = new_max
+            best_moves = list(moves)
+            best_t = dict(before, **cur_t)
+    return dict(source=source, candidates=cands,
+                before={h: round(before[h], 1) for h in involved},
+                after={h: round(best_t[h], 1) for h in involved},
+                moves=best_moves)
+
+
+def rebalance(db, source=None, candidates=None, dry_run=False):
+    """Plan and optionally execute a queue rebalance from source to K>=1 candidate hosts."""
+    plan = plan_rebalance(db, source, candidates)
+    if dry_run or not plan["moves"]:
+        return dict(plan, moved=[], failed=[])
+    moved, failed, touched = [], [], set()
+    for m in plan["moves"]:
+        try:
+            move_job(db, m["id"], m["to_host"])
+            moved.append(m)
+            touched.add(m["to_host"])
+        except Fail as e:
+            failed.append(dict(m, error=str(e)))
+    if touched:
+        par(sync_host, touched)
+    return dict(plan, moved=moved, failed=failed)
+
+
+def reallocate_down(db, hosts=None, down_after=0, include_queued=False, dry_run=False):
+    """Move waiting jobs off unreachable hosts onto live capable hosts.
+    Pending undelivered jobs (sent=0, tried=0) are unpinned in place (zero double-run risk).
+    With include_queued=True, jobs already queued/tried on the down host are replaced by a new job on a live host,
+    the old id is marked cancel=1 (delivered when the down host reconnects), and any held children are repointed."""
+    all_hosts = load_hosts(db)
+    by_name = {h["name"]: h for h in all_hosts}
+    if hosts:
+        for name in hosts:
+            if name not in by_name:
+                raise Fail("unknown host %r (see: tshed hosts)" % name)
+    now = time.time()
+    down = [h["name"] for h in all_hosts if h["err"] and (not hosts or h["name"] in hosts)
+            and (down_after <= 0 or (h.get("down_since") is not None and now - h["down_since"] >= down_after))]
+    live = [host_model(h) for h in all_hosts if not h["err"] and h["s"]]
+    if not down or not live:
+        return [], set()
+    actions, evs = [], []
+    for dh in down:
+        rows = db.execute("SELECT id, host, state, sent, tried, j, stage FROM jobs "
+                          "WHERE host=? AND cancel=0 AND state IN ('pending','queued') ORDER BY prio DESC, created, id", (dh,)).fetchall()
+        for r in rows:
+            is_unsent = r["state"] == "pending" and not r["sent"] and not r["tried"]
+            if not is_unsent and not include_queued:
+                continue
+            j = unpack(r["j"])
+            if not any(host_can_run(hinfo, j) for hinfo in live):
+                continue
+            if is_unsent:
+                if dry_run:
+                    actions.append(dict(id=r["id"], new_id=r["id"], name=j.get("name"), from_host=dh, to_host=None, mode="unpin"))
+                    continue
+                n = db.execute("UPDATE jobs SET host=NULL, sent=0, tried=0, gen=gen+1, eid=0 "
+                               "WHERE id=? AND host=? AND sent=0 AND tried=0 AND state='pending' AND cancel=0", (r["id"], dh)).rowcount
+                if n:
+                    act = dict(id=r["id"], new_id=r["id"], name=j.get("name"), from_host=dh, to_host=None, mode="unpin")
+                    actions.append(act)
+                    evs.append(dict(host=None, job=r["id"], kind="reallocated", ts=time.time(),
+                                    data=dict(id=r["id"], new_id=r["id"], name=j.get("name"), from_host=dh, mode="unpin", reason="host_down")))
+            else:
+                if dry_run:
+                    actions.append(dict(id=r["id"], new_id=None, name=j.get("name"), from_host=dh, to_host=None, mode="replace"))
+                    continue
+                spec = dict(j, stage=json.loads(r["stage"]) if r["stage"] else None)
+                new_id = add_job(db, spec, host=None)
+                for hr in db.execute("SELECT id, parents FROM jobs WHERE state='held' AND parents IS NOT NULL").fetchall():
+                    ps = json.loads(hr["parents"])
+                    if r["id"] in ps:
+                        db.execute("UPDATE jobs SET parents=? WHERE id=? AND state='held'",
+                                   (json.dumps([new_id if p == r["id"] else p for p in ps]), hr["id"]))
+                cancel(db, r["id"])
+                act = dict(id=r["id"], new_id=new_id, name=j.get("name"), from_host=dh, to_host=None, mode="replace")
+                actions.append(act)
+                evs.append(dict(host=None, job=new_id, kind="reallocated", ts=time.time(),
+                                data=dict(id=r["id"], new_id=new_id, name=j.get("name"), from_host=dh, mode="replace", reason="host_down")))
+    touched = dispatch(db) if (not dry_run and actions) else set()
+    if not dry_run:
+        for act in actions:
+            row = db.execute("SELECT host FROM jobs WHERE id=?", (act["new_id"],)).fetchone()
+            act["to_host"] = row[0] if row else None
+        for ev in evs:
+            row = db.execute("SELECT host FROM jobs WHERE id=?", (ev["data"]["new_id"],)).fetchone()
+            ev["data"]["to_host"] = row[0] if row else None
+            fire(ev)
+    return actions, touched
 
 
 def job_stats(db, names=None, since=0):
@@ -4743,8 +5119,10 @@ def tui(interval):
         OUT.flush()
         tty.setcbreak(fd) if on else termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
-    def get_key(timeout, pending=[]):  # one key per call, even when several arrive in one read (paste, key repeat)
-        if not pending:
+    key_buf = []
+
+    def get_key(timeout):  # one key per call, even when several arrive in one read (paste, key repeat)
+        if not key_buf:
             ready = select.select([fd, redraw_r], [], [], timeout)[0]
             if redraw_r in ready:
                 with contextlib.suppress(OSError):
@@ -4754,8 +5132,8 @@ def tui(interval):
             s = os.read(fd, 1024).decode("utf-8", "ignore")
             while s == "\x1b" and select.select([fd], [], [], 0.02)[0]:
                 s += os.read(fd, 1024).decode("utf-8", "ignore")
-            pending.extend(re.findall(r"\x1b(?:\[[0-9;?<]*[A-Za-z~]|O[A-Z])?|.", s, re.S))
-        return pending.pop(0) if pending else ""
+            key_buf.extend(re.findall(r"\x1b(?:\[[0-9;?<]*[A-Za-z~]|O[A-Z])?|.", s, re.S))
+        return key_buf.pop(0) if key_buf else ""
 
     def background(fn, *args):
         def go():
@@ -5389,8 +5767,31 @@ def build_parser():
     s.add_argument("-p", "--prio", type=int, help="new priority (higher runs first)")
     s.add_argument("-H", "--host", help="move to this host; 'any' lets the server pick")
     s.add_argument("-f", "--force", action="store_true", help="start now: skip the queue order, share busy cores if needed")
+    s = sub.add_parser("rebalance", help="move queued jobs from a host to K candidate hosts to reduce completion time",
+                       description="Estimate each host's queue completion time from its resources (cores, RAM, GPUs) and "
+                                   "expected job lengths (-x, historical medians, or timeout/2). If moving queued jobs from "
+                                   "HOST to CANDIDATES reduces overall expected completion time, move them.")
+    s.add_argument("host", nargs="?", metavar="HOST", help="source host (default: busiest live host with queued jobs)")
+    s.add_argument("candidates", nargs="*", metavar="CANDIDATE", help="candidate destination hosts (default: all other live hosts)")
+    s.add_argument("-n", "--dry-run", action="store_true", help="show the plan without moving any jobs")
+    s.add_argument("--json", action="store_true", help="output the plan and result as JSON")
+    s = sub.add_parser("reallocate", help="move waiting jobs off down host(s) to live hosts",
+                       description="Reallocate waiting jobs pinned to unreachable hosts onto live capable hosts. By default "
+                                   "only undelivered pending jobs are unpinned (zero double-run risk). With --queued, jobs "
+                                   "already queued on the down host are also replaced on a live host and the old id is "
+                                   "marked cancelled for when the host returns. For automatic reallocation, set "
+                                   "`auto_reallocate: true` in config.json or pass `--auto-reallocate` to `serve`.")
+    s.add_argument("hosts", nargs="*", metavar="HOST", help="down hosts to reallocate from (default: all down hosts)")
+    s.add_argument("--queued", action="store_true", help="also replace jobs already queued on the down host (cancels old id on reconnect)")
+    s.add_argument("--down-after", type=dur, default=0, metavar="DUR", help="only hosts down for at least DUR (default 0)")
+    s.add_argument("-n", "--dry-run", action="store_true", help="show what would be reallocated without changing anything")
+    s.add_argument("--json", action="store_true", help="output as JSON")
     s = sub.add_parser("serve", help="headless server loop: deliver jobs, ingest events, run callbacks")
     s.add_argument("-i", "--interval", type=float, default=10, help="poll seconds")
+    s.add_argument("--auto-reallocate", action="store_true", help="automatically reallocate waiting jobs off hosts that go down (default on)")
+    s.add_argument("--no-auto-reallocate", action="store_true", help="disable automatic reallocation off down hosts")
+    s.add_argument("--down-after", type=dur, default=None, metavar="DUR", help="seconds a host must stay down before auto-reallocation (default 600s)")
+    s.add_argument("--reallocate-queued", action="store_true", help="with --auto-reallocate: also replace jobs already queued on down hosts (default on)")
     s = sub.add_parser("tui", help="interactive dashboard (the default); also the server loop while open")
     s.add_argument("-i", "--interval", type=float, default=5, help="poll seconds")
     s = sub.add_parser("theme", help="list color themes, or pick one",
@@ -5455,7 +5856,7 @@ def completion(shell, sub, public):
                 flags.append((act.option_strings, act.nargs != 0, act.help))
             elif act.dest in ("id", "ids") and name != "owner":
                 kind = "active" if name in ("wait", "cancel", "prio", "edit", "pause", "resume") else "jobs"
-            elif act.dest in ("hosts", "host") or (act.dest == "names" and name == "uninstall"):
+            elif act.dest in ("hosts", "host", "candidates") or (act.dest == "names" and name == "uninstall"):
                 kind = "hosts"
             elif act.dest == "shell":
                 kind = "shells"
@@ -5526,7 +5927,7 @@ def main():
     global ECHO, STAGE_MODE
     p, sub, public = build_parser()
     a = p.parse_args()
-    STAGE_MODE = "bg" if a.op in (None, "tui", "serve") else "sync" if a.op in ("submit", "wait", "edit", "fetch") else None
+    STAGE_MODE = "bg" if a.op in (None, "tui", "serve") else "sync" if a.op in ("submit", "wait", "edit", "fetch", "rebalance", "reallocate") else None
 
     if a.op == "setup":
         return setup(a)
@@ -5572,8 +5973,16 @@ def _main_db(db, a):
             raise Fail("the dashboard needs a terminal; see tshed --help for commands")
         return tui(getattr(a, "interval", 5))
     if a.op == "serve":
+        global AUTO_REALLOCATE
+        if a.no_auto_reallocate:
+            AUTO_REALLOCATE = False
+        elif a.auto_reallocate or a.down_after is not None or a.reallocate_queued:
+            AUTO_REALLOCATE = dict(down_after=DOWN_AFTER_DEFAULT if a.down_after is None else a.down_after,
+                                   include_queued=True if a.reallocate_queued else REALLOCATE_QUEUED_DEFAULT)
         ECHO = True
-        print("tshed %s serving %d hosts every %gs" % (VERSION, len(known), a.interval), flush=True)
+        ar_on = AUTO_REALLOCATE is not False and (AUTO_REALLOCATE or load_cfg().get("auto_reallocate", AUTO_REALLOCATE_DEFAULT))
+        print("tshed %s serving %d hosts every %gs%s" % (VERSION, len(known), a.interval,
+                                                         " (auto-reallocate)" if ar_on else ""), flush=True)
         while True:
             sync_all()
             pull_due_bg()
@@ -5835,6 +6244,46 @@ def _main_db(db, a):
             raise Fail("nothing to change: give -p PRIO, -H HOST or --force")
         host = False if a.host is None else None if a.host in ("any", "") else a.host
         print(jid, "; ".join(edit_job(db, jid, a.prio, host, a.force)))
+    elif a.op == "rebalance":
+        sync_all()
+        res = rebalance(db, a.host, a.candidates or None, dry_run=a.dry_run)
+        if a.json:
+            print(json.dumps(res))
+            return 1 if res["failed"] else 0
+        if not res["moves"]:
+            if res["source"] is None:
+                print("no queued jobs to rebalance")
+            else:
+                print("no rebalancing improves completion time (%s: %s; %s)" % (
+                    res["source"], fmt_dur(res["before"][res["source"]], 1),
+                    ", ".join("%s: %s" % (h, fmt_dur(res["before"][h], 1)) for h in res["candidates"])))
+            return 0
+        verb = "would move" if a.dry_run else "moved"
+        items = res["moves"] if a.dry_run else res["moved"]
+        for m in items:
+            print("%s %s (%s) %s → %s" % (verb, m["id"], m.get("name") or "-", m["from_host"], m["to_host"]))
+        for m in res["failed"]:
+            print("tshed: failed to move %s: %s" % (m["id"], m["error"]), file=sys.stderr)
+        print("queue time: " + ", ".join("%s %s → %s" % (h, fmt_dur(res["before"][h], 1), fmt_dur(res["after"][h], 1))
+                                         for h in [res["source"]] + res["candidates"]))
+        return 1 if res["failed"] else 0
+    elif a.op == "reallocate":
+        sync_all()
+        actions, touched = reallocate_down(db, hosts=a.hosts or None, down_after=a.down_after,
+                                           include_queued=a.queued, dry_run=a.dry_run)
+        if touched and not a.dry_run:
+            par(sync_host, touched)
+        if a.json:
+            print(json.dumps(dict(reallocated=actions, dry_run=a.dry_run)))
+            return 0
+        if not actions:
+            print("nothing to reallocate")
+            return 0
+        verb = "would reallocate" if a.dry_run else "reallocated"
+        for act in actions:
+            ids = "%s → %s" % (act["id"], act["new_id"]) if act["mode"] == "replace" and act.get("new_id") else act["id"]
+            print("%s %s (%s) off %s → %s [%s]" % (verb, ids, act.get("name") or "-", act["from_host"], act.get("to_host") or "(any)", act["mode"]))
+        return 0
     elif a.op == "prio":
         jid = resolve(db, a.id)
         waiting_job(db, jid, "re-prioritised")

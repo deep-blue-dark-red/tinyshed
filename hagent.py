@@ -24,7 +24,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 VERSION = "0.2.0"
 SDK_IDLE_GRACE = 3.0  # seconds of quiet after stdin EOF before stopping maki
@@ -99,6 +99,14 @@ class HagentError(Exception):
     """Configuration or usage error (exit 4)."""
 
 
+class SessionLockedError(HagentError):
+    """Session is already open in another hagent run (exit 3)."""
+
+
+class BackendError(HagentError):
+    """Backend failed or exited without a result (exit 1)."""
+
+
 @dataclass
 class Request:
     prompt: str
@@ -165,7 +173,11 @@ def resume_backend(req: Request, backend: str, record: dict[str, Any]) -> str:
 
 
 def build_argv(
-    req: Request, backend: str, prompt: str, resume_id: str | None
+    req: Request,
+    backend: str,
+    prompt: str,
+    resume_id: str | None,
+    session: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Translate one unified request into backend argv + environment delta.
 
@@ -173,9 +185,10 @@ def build_argv(
     verbatim by --dry-run.
     """
     env: dict[str, str] = {}
+    dash_prompt = not req.sdk and prompt.startswith("-")
     if backend == "claude":
         argv = [which_backend("claude"), "-p"]
-        if not req.sdk:
+        if not req.sdk and not dash_prompt:
             argv.append(prompt)
         argv += ["--output-format", "stream-json", "--verbose"]
         if req.sdk:
@@ -220,9 +233,11 @@ def build_argv(
                 "hagent: --image is not mapped to claude; use a multimodal model prompt",
                 file=sys.stderr,
             )
+        if dash_prompt:
+            argv += ["--", prompt]
     else:
         argv = [which_backend("maki"), "-p"]
-        if not req.sdk:
+        if not req.sdk and not dash_prompt:
             argv.append(prompt)
         argv += ["--output-format", "stream-json", "--verbose"]
         if req.sdk:
@@ -234,9 +249,13 @@ def build_argv(
         if req.sdk:
             mode = req.permission_mode or ("bypassPermissions" if req.permission == "off" else "default")
             argv += ["--permission-mode", mode]
+            if req.isolated or (mode != "bypassPermissions" and not req.keep_config):
+                argv.append("--no-plugins")
         elif req.permission == "off":
             argv.append("--yolo")
-        elif not req.keep_config:
+            if req.isolated:
+                argv.append("--no-plugins")
+        elif req.isolated or not req.keep_config:
             # Plain print is already unattended; drop user init.lua so a local
             # always_yolo cannot silently defeat the strict policy.
             argv.append("--no-plugins")
@@ -254,9 +273,11 @@ def build_argv(
         if resume_id:
             argv += ["-r", resume_id]
         else:
-            argv += ["--session-id", maki_session_id(req.session or uuid.uuid4().hex)]
+            argv += ["--session-id", maki_session_id(session or req.session or uuid.uuid4().hex)]
         for image in req.images:
             argv += ["--image", image]
+        if dash_prompt:
+            argv += ["--", prompt]
     return argv, env
 
 
@@ -322,9 +343,12 @@ def events_for(line: str, backend: str, run_id: str, session: str) -> list[dict[
             }
         )
     elif kind in ("assistant", "user"):
-        content = (msg.get("message") or {}).get("content", [])
+        msg_obj = msg.get("message")
+        content = msg_obj.get("content") if isinstance(msg_obj, dict) else []
         if isinstance(content, str):
             content = [{"type": "text", "text": content}]
+        elif not isinstance(content, list):
+            content = []
         parent = msg.get("parent_tool_use_id")
         for block in content:
             if not isinstance(block, dict):
@@ -371,23 +395,45 @@ def _type_ok(value: Any, expected: str) -> bool:
     return isinstance(value, typ)
 
 
-def validate_json(value: Any, schema: dict[str, Any], path: str = "$", root: dict[str, Any] | None = None) -> list[str]:
+def _json_eq(a: Any, b: Any) -> bool:
+    """JSON equality where booleans never equal integers (unlike Python's True == 1)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_eq(a[k], b[k]) for k in a)
+    return a == b
+
+
+def validate_json(
+    value: Any,
+    schema: dict[str, Any],
+    path: str = "$",
+    root: dict[str, Any] | None = None,
+    _seen: frozenset[str] = frozenset(),
+) -> list[str]:
     """Validate the common JSON Schema subset used for structured output.
 
     Supports type, enum, const, properties, required, additionalProperties,
     items, min/max items, min/max length, pattern, numeric bounds and local
-    $ref into $defs. Unknown keywords are ignored, like most validators.
+    $ref into $defs/definitions. Unknown keywords are ignored, like most validators.
     """
     errors: list[str] = []
     if not isinstance(schema, dict):
         return errors
     root = root or schema
     ref = schema.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#/$defs/"):
-        defs = root.get("$defs") or root.get("definitions") or {}
-        target = defs.get(ref.rsplit("/", 1)[-1])
-        if isinstance(target, dict):
-            return validate_json(value, target, path, root)
+    if isinstance(ref, str):
+        if ref in _seen:
+            return [f"{path}: cyclic $ref {ref}"]
+        if ref.startswith("#/$defs/") or ref.startswith("#/definitions/"):
+            defs = root.get("$defs") if ref.startswith("#/$defs/") else root.get("definitions")
+            if not isinstance(defs, dict):
+                defs = root.get("$defs") or root.get("definitions") or {}
+            target = defs.get(ref.rsplit("/", 1)[-1]) if isinstance(defs, dict) else None
+            if isinstance(target, dict):
+                return validate_json(value, target, path, root, _seen | {ref})
         return [f"{path}: unresolved $ref {ref}"]
 
     expected = schema.get("type")
@@ -395,9 +441,9 @@ def validate_json(value: Any, schema: dict[str, Any], path: str = "$", root: dic
         return [f"{path}: expected {expected}, got {type(value).__name__}"]
     if isinstance(expected, list) and not any(_type_ok(value, t) for t in expected):
         return [f"{path}: expected one of {expected}, got {type(value).__name__}"]
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(_json_eq(value, item) for item in schema["enum"]):
         errors.append(f"{path}: not in enum")
-    if "const" in schema and value != schema["const"]:
+    if "const" in schema and not _json_eq(value, schema["const"]):
         errors.append(f"{path}: not the required constant")
 
     if isinstance(value, dict):
@@ -405,10 +451,15 @@ def validate_json(value: Any, schema: dict[str, Any], path: str = "$", root: dic
         for key in schema.get("required") or []:
             if key not in value:
                 errors.append(f"{path}.{key}: required")
-        if schema.get("additionalProperties") is False:
+        ap = schema.get("additionalProperties")
+        if ap is False:
             for key in value:
                 if key not in props:
                     errors.append(f"{path}.{key}: additional property not allowed")
+        elif isinstance(ap, dict):
+            for key in value:
+                if key not in props:
+                    errors += validate_json(value[key], ap, f"{path}.{key}", root)
         for key, subschema in props.items():
             if key in value and isinstance(subschema, dict):
                 errors += validate_json(value[key], subschema, f"{path}.{key}", root)
@@ -426,8 +477,12 @@ def validate_json(value: Any, schema: dict[str, Any], path: str = "$", root: dic
             errors.append(f"{path}: shorter than {schema['minLength']}")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             errors.append(f"{path}: longer than {schema['maxLength']}")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
-            errors.append(f"{path}: does not match pattern")
+        if "pattern" in schema:
+            try:
+                if not re.search(schema["pattern"], value):
+                    errors.append(f"{path}: does not match pattern")
+            except re.error as exc:
+                errors.append(f"{path}: invalid pattern ({exc})")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
             errors.append(f"{path}: below minimum")
@@ -436,7 +491,7 @@ def validate_json(value: Any, schema: dict[str, Any], path: str = "$", root: dic
     for alt_key in ("anyOf", "oneOf"):
         branches = schema.get(alt_key)
         if isinstance(branches, list):
-            passes = [not validate_json(value, b, path, root) for b in branches if isinstance(b, dict)]
+            passes = [not validate_json(value, b, path, root, _seen) for b in branches if isinstance(b, dict)]
             ok = any(passes) if alt_key == "anyOf" else sum(passes) == 1
             if not ok:
                 errors.append(f"{path}: no valid {alt_key} branch")
@@ -477,9 +532,19 @@ class SessionStore:
     def all(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
+        out: list[dict[str, Any]] = []
         with self._locked() as handle:
             handle.seek(0)
-            return [json.loads(line) for line in handle if line.strip()]
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+        return out
 
     def find(self, session: str) -> dict[str, Any] | None:
         for record in reversed(self.all()):
@@ -501,6 +566,7 @@ class SessionLock:
     def __init__(self, home: Path, session: str):
         import hashlib
 
+        self.session = session
         digest = hashlib.sha256(session.encode()).hexdigest()[:24]
         self.path = home / "locks" / f"{digest}.lock"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -510,7 +576,8 @@ class SessionLock:
         try:
             fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise HagentError(f"session {self.path.stem[:12]} is open in another hagent run")
+            self.handle.close()
+            raise SessionLockedError(f"session {self.session} is open in another hagent run")
         return self
 
     def __exit__(self, *_: Any) -> None:
@@ -532,44 +599,58 @@ def run_once(
     prompt: str,
     run_id: str,
 ) -> tuple[dict[str, Any] | None, int, list[dict[str, Any]]]:
-    argv, env_delta = build_argv(req, backend, prompt, resume_id)
+    argv, env_delta = build_argv(req, backend, prompt, resume_id, session=session)
     if req.dry_run:
         print(json.dumps({"argv": argv, "env": env_delta, "cwd": req.cwd or os.getcwd()}, indent=2))
         return None, 0, []
 
     env = os.environ.copy()
     env.update(env_delta)
-    proc = subprocess.Popen(
-        argv,
-        cwd=req.cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=req.cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+    except OSError as exc:
+        raise HagentError(f"cannot start {backend}: {exc}") from exc
     events: list[dict[str, Any]] = []
     result: dict[str, Any] | None = None
     extra_cost = 0.0
     extra_usage: dict[str, float] = {}
     assert proc.stdout is not None
-    for line in proc.stdout:
-        for event in events_for(line, backend, run_id, session):
-            if event["event"] == "usage_extra":
-                extra_cost += event["cost_usd"]
-                for key, value in (event["usage"] or {}).items():
-                    if isinstance(value, (int, float)):
-                        extra_usage[key] = extra_usage.get(key, 0) + value
-                events.append(event)
-            elif event["event"] == "result":
-                result = event
-                if req.schema is None:
-                    # Stream the result as soon as the backend produces it;
-                    # trailing spend is reported by a later usage event.
+    try:
+        for line in proc.stdout:
+            for event in events_for(line, backend, run_id, session):
+                if event["event"] == "usage_extra":
+                    extra_cost += event["cost_usd"]
+                    for key, value in (event["usage"] or {}).items():
+                        if isinstance(value, (int, float)):
+                            extra_usage[key] = extra_usage.get(key, 0) + value
+                    events.append(event)
+                elif event["event"] == "result":
+                    result = event
+                    if req.schema is None:
+                        # Stream the result as soon as the backend produces it;
+                        # trailing spend is reported by a later usage event.
+                        emit(event, req)
+                else:
+                    events.append(event)
                     emit(event, req)
-            else:
-                events.append(event)
-                emit(event, req)
-    proc.stdout.close()
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
     rc = proc.wait()
     if result is not None:
         result["cost_usd"] = round(result["cost_usd"] + extra_cost, 6)
@@ -579,15 +660,13 @@ def run_once(
         result["usage"] = usage
         events.append({"v": 1, "run_id": run_id, "session": session, "backend": backend, "event": "usage", "cost_usd": result["cost_usd"], "usage": usage})
         events.append(result)
-        emit(events[-2], req)
-        if req.schema is not None:
-            # run() emits the validated result after schema checks.
-            pass
-        elif extra_cost:
-            corrected = dict(result)
-            corrected["cost_usd"] = result["cost_usd"]
-            corrected["corrected"] = True
-            emit(corrected, req)
+        if req.schema is None:
+            emit(events[-2], req)
+            if extra_cost or extra_usage:
+                corrected = dict(result)
+                corrected["cost_usd"] = result["cost_usd"]
+                corrected["corrected"] = True
+                emit(corrected, req)
     return result, rc, events
 
 
@@ -615,6 +694,22 @@ def run(req: Request) -> dict[str, Any]:
         session = record["session"]
         resume_id = record.get("backend_session")
 
+    if req.dry_run:
+        prompt = req.prompt or ""
+        run_once(req, backend, session, resume_id, prompt, run_id)
+        return {
+            "run_id": run_id,
+            "session": session,
+            "backend": backend,
+            "dry_run": True,
+            "result": "",
+            "is_error": False,
+            "cost_usd": 0.0,
+            "usage": {},
+            "schema_errors": [],
+            "events": [],
+        }
+
     with SessionLock(home, session):
         prompt = req.prompt
         if not prompt:
@@ -629,6 +724,8 @@ def run(req: Request) -> dict[str, Any]:
         errors: list[str] = []
         previous = ""
         final_start = 0
+        total_cost = 0.0
+        total_usage: dict[str, float] = {}
 
         for attempt in range(req.schema_retries + 1 if req.schema is not None else 1):
             attempt_start = len(all_events)
@@ -640,25 +737,19 @@ def run(req: Request) -> dict[str, Any]:
                     schema=json.dumps(req.schema, separators=(",", ":")),
                 ) + "\n\n" + prompt
             result, rc, events = run_once(req, backend, session, resume_id, effective, run_id)
-            if req.dry_run:
-                return {
-                    "run_id": run_id,
-                    "session": session,
-                    "backend": backend,
-                    "dry_run": True,
-                    "result": "",
-                    "is_error": False,
-                    "cost_usd": 0.0,
-                    "usage": {},
-                    "schema_errors": [],
-                    "events": [],
-                }
             all_events += events
             if result is None:
                 break
+            final_start = attempt_start
+            total_cost = round(total_cost + float(result.get("cost_usd") or 0.0), 6)
+            for key, value in (result.get("usage") or {}).items():
+                if isinstance(value, (int, float)):
+                    total_usage[key] = total_usage.get(key, 0) + value
             backend_session = result.get("session_id") or resume_id or session
             resume_id = backend_session
             if req.schema is None:
+                break
+            if result.get("is_error"):
                 break
             native = result.get("structured_output")
             if native is not None:
@@ -671,16 +762,19 @@ def run(req: Request) -> dict[str, Any]:
                 previous = result.get("text") or ""
                 structured, errors = parse_structured(previous, req.schema)
             if not errors:
-                final_start = attempt_start
                 break
-            if "Not logged in" in (result.get("text") or ""):
+            if "Not logged in" in (result.get("text") or "") or attempt >= req.schema_retries:
                 break
             retry_event = {"v": 1, "run_id": run_id, "session": session, "backend": backend, "event": "schema_retry", "attempt": attempt + 1, "errors": errors}
             all_events.append(retry_event)
             emit(retry_event, req)
 
     if result is None:
-        raise HagentError(f"backend {backend} produced no result (exit {rc})")
+        raise BackendError(f"backend {backend} produced no result (exit {rc})")
+    if rc != 0:
+        result["is_error"] = True
+    result["cost_usd"] = total_cost
+    result["usage"] = total_usage
     if final_start:
         # Keep the retry history but drop terminal events from failed attempts,
         # so --output json has one result and one usage total.
@@ -688,6 +782,11 @@ def run(req: Request) -> dict[str, Any]:
             e for e in all_events[:final_start]
             if e["event"] not in ("result", "usage", "usage_extra")
         ] + all_events[final_start:]
+    for e in reversed(all_events):
+        if e["event"] == "usage":
+            e["cost_usd"] = total_cost
+            e["usage"] = dict(total_usage)
+            break
 
     if req.schema is not None:
         result["structured_output"] = structured
@@ -701,8 +800,8 @@ def run(req: Request) -> dict[str, Any]:
                 "session": session,
                 "backend": backend,
                 "event": "usage",
-                "cost_usd": result.get("cost_usd", 0.0),
-                "usage": result.get("usage", {}),
+                "cost_usd": total_cost,
+                "usage": total_usage,
             },
             req,
         )
@@ -718,28 +817,30 @@ def run(req: Request) -> dict[str, Any]:
         "structured_output": result.get("structured_output"),
         "is_error": bool(result.get("is_error")),
         "stop_reason": result.get("stop_reason"),
-        "cost_usd": result.get("cost_usd", 0.0),
-        "usage": result.get("usage", {}),
+        "cost_usd": total_cost,
+        "usage": total_usage,
         "duration_ms": result.get("duration_ms"),
         "schema_errors": result.get("schema_errors", []),
         "events": all_events,
     }
-    if not req.dry_run:
-        store.append(
-            {
-                "ts": time.time(),
-                "run_id": run_id,
-                "session": session,
-                "backend": backend,
-                "backend_session": summary["backend_session"],
-                "cwd": os.path.realpath(req.cwd or os.getcwd()),
-                "cost_usd": summary["cost_usd"],
-            }
-        )
+    store.append(
+        {
+            "ts": time.time(),
+            "run_id": run_id,
+            "session": session,
+            "backend": backend,
+            "backend_session": summary["backend_session"],
+            "cwd": os.path.realpath(req.cwd or os.getcwd()),
+            "cost_usd": summary["cost_usd"],
+        }
+    )
     if req.output == "json":
         print(json.dumps(summary, indent=2))
     elif req.output == "text":
-        print(summary["result"] or "")
+        if req.schema is not None and summary["structured_output"] is not None and not summary["result"]:
+            print(json.dumps(summary["structured_output"]))
+        else:
+            print(summary["result"] or "")
         if summary["schema_errors"]:
             for error in summary["schema_errors"]:
                 print(f"hagent: schema: {error}", file=sys.stderr)
@@ -818,57 +919,76 @@ def run_sdk(req: Request) -> dict[str, Any]:
         session = record["session"]
         resume_id = record.get("backend_session")
 
+    if req.dry_run:
+        argv, env_delta = build_argv(req, backend, "", resume_id, session=session)
+        print(json.dumps({"argv": argv, "env": env_delta, "cwd": req.cwd or os.getcwd()}, indent=2))
+        return {
+            "run_id": run_id,
+            "session": session,
+            "backend": backend,
+            "dry_run": True,
+            "result": "",
+            "is_error": False,
+            "cost_usd": 0.0,
+            "usage": {},
+            "schema_errors": [],
+            "events": [],
+        }
+
     with SessionLock(home, session):
-        argv, env_delta = build_argv(req, backend, "", resume_id)
-        if req.dry_run:
-            print(json.dumps({"argv": argv, "env": env_delta, "cwd": req.cwd or os.getcwd()}, indent=2))
-            return {
-                "run_id": run_id,
-                "session": session,
-                "backend": backend,
-                "dry_run": True,
-                "result": "",
-                "is_error": False,
-                "cost_usd": 0.0,
-                "usage": {},
-                "schema_errors": [],
-                "events": [],
-            }
+        argv, env_delta = build_argv(req, backend, "", resume_id, session=session)
         env = os.environ.copy()
         env.update(env_delta)
-        proc = subprocess.Popen(
-            argv,
-            cwd=req.cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=req.cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            raise HagentError(f"cannot start {backend}: {exc}") from exc
         stop = threading.Event()
         stdin_closed = threading.Event()
         last_output = [time.monotonic()]
-        seen_result = [False]
         pending = [0]  # user turns sent but not yet answered
         output_lock = threading.Lock()
+
+        def is_user_turn(wire: str) -> bool:
+            try:
+                parsed = json.loads(wire)
+            except json.JSONDecodeError:
+                return False
+            return isinstance(parsed, dict) and parsed.get("type") == "user"
 
         def pump_stdin() -> None:
             assert proc.stdin is not None
 
             def send(forward: str) -> None:
-                proc.stdin.write(forward)
-                proc.stdin.flush()
-                if forward.startswith('{"type":"user"'):
-                    # A new turn is in flight: do not let the idle watchdog
-                    # mistake the previous turn's result for the last one.
+                user_turn = is_user_turn(forward)
+                if user_turn:
+                    # Increment pending BEFORE writing so a fast result cannot
+                    # decrement pending below 0 before this thread records it.
                     with output_lock:
-                        seen_result[0] = False
                         pending[0] += 1
                         last_output[0] = time.monotonic()
+                try:
+                    proc.stdin.write(forward)
+                    proc.stdin.flush()
+                except BaseException:
+                    if user_turn:
+                        with output_lock:
+                            pending[0] = max(0, pending[0] - 1)
+                    raise
 
             try:
                 if req.prompt:
-                    send(translate_inbound(req.prompt))
+                    initial = translate_inbound(req.prompt)
+                    if initial is not None:
+                        send(initial)
                 for line in sys.stdin:
                     if stop.is_set():
                         break
@@ -894,7 +1014,17 @@ def run_sdk(req: Request) -> dict[str, Any]:
                     quiet = time.monotonic() - last_output[0]
                     done = pending[0] == 0
                 if done and quiet > SDK_IDLE_GRACE:
-                    proc.terminate()
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        return
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     return
                 stop.wait(0.2)
 
@@ -909,6 +1039,8 @@ def run_sdk(req: Request) -> dict[str, Any]:
         result: dict[str, Any] | None = None
         extra_cost = 0.0
         extra_usage: dict[str, float] = {}
+        turn_extra_cost = 0.0
+        turn_extra_usage: dict[str, float] = {}
         total_cost = 0.0
         total_usage: dict[str, float] = {}
         try:
@@ -919,28 +1051,34 @@ def run_sdk(req: Request) -> dict[str, Any]:
                 for event in events_for(line, backend, run_id, session):
                     if event["event"] == "usage_extra":
                         extra_cost += event["cost_usd"]
+                        turn_extra_cost += event["cost_usd"]
                         for key, value in (event["usage"] or {}).items():
                             if isinstance(value, (int, float)):
                                 extra_usage[key] = extra_usage.get(key, 0) + value
+                                turn_extra_usage[key] = turn_extra_usage.get(key, 0) + value
+                        events.append(event)
+                        emit(event, req)
                         if result is not None:
                             corrected = dict(result)
-                            corrected["cost_usd"] = round(result["cost_usd"] + extra_cost, 6)
+                            corrected["cost_usd"] = round(result["cost_usd"] + turn_extra_cost, 6)
                             merged = dict(result.get("usage") or {})
-                            for key, value in extra_usage.items():
+                            for key, value in turn_extra_usage.items():
                                 merged[key] = merged.get(key, 0) + value
                             corrected["usage"] = merged
                             corrected["corrected"] = True
                             events.append(corrected)
                             emit(corrected, req)
+                        continue
                     elif event["event"] == "result":
                         with output_lock:
                             pending[0] = max(0, pending[0] - 1)
-                            seen_result[0] = True
                         total_cost += event["cost_usd"]
                         for key, value in (event.get("usage") or {}).items():
                             if isinstance(value, (int, float)):
                                 total_usage[key] = total_usage.get(key, 0) + value
                         result = event
+                        turn_extra_cost = 0.0
+                        turn_extra_usage = {}
                     events.append(event)
                     emit(event, req)
             proc.stdout.close()
@@ -972,10 +1110,11 @@ def run_sdk(req: Request) -> dict[str, Any]:
         events.append(total)
         emit(total, req)
 
+    start_sid = next((e.get("session_id") for e in events if e["event"] == "start" and e.get("session_id")), None)
     summary = {
         "run_id": run_id,
         "session": session,
-        "backend_session": (result or {}).get("session_id") or resume_id or session,
+        "backend_session": (result or {}).get("session_id") or start_sid or resume_id or session,
         "backend": backend,
         "model": next((e.get("model") for e in events if e["event"] == "start"), None),
         "result": (result or {}).get("text"),
@@ -988,7 +1127,7 @@ def run_sdk(req: Request) -> dict[str, Any]:
         "events": events,
         "schema_errors": [],
     }
-    if not req.dry_run:
+    if result is not None or start_sid is not None:
         store.append(
             {
                 "ts": time.time(),
@@ -1039,7 +1178,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    schema: dict[str, Any] | None = None
     if args.sdk and args.schema:
         print("hagent: --schema is one-shot only; validate in the client", file=sys.stderr)
         return 4
@@ -1049,10 +1187,14 @@ def main(argv: list[str] | None = None) -> int:
     schema: dict[str, Any] | None = None
     if args.schema:
         try:
-            schema = json.loads(Path(args.schema).read_text())
+            loaded = json.loads(Path(args.schema).read_text())
         except (OSError, json.JSONDecodeError) as exc:
             print(f"hagent: cannot read schema: {exc}", file=sys.stderr)
             return 4
+        if not isinstance(loaded, dict):
+            print("hagent: schema must be a JSON object", file=sys.stderr)
+            return 4
+        schema = loaded
     req = Request(
         prompt="" if args.prompt in (None, "-") else args.prompt,
         backend=args.backend,
@@ -1078,9 +1220,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         summary = run_sdk(req) if args.sdk else run(req)
+    except SessionLockedError as exc:
+        print(f"hagent: {exc}", file=sys.stderr)
+        return 3
+    except BackendError as exc:
+        print(f"hagent: {exc}", file=sys.stderr)
+        return 1
     except HagentError as exc:
         print(f"hagent: {exc}", file=sys.stderr)
-        return 3 if "another hagent run" in str(exc) else 4
+        return 4
     except KeyboardInterrupt:
         return 130
     if summary["is_error"]:

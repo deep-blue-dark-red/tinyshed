@@ -502,5 +502,76 @@ class TestSDK(Base):
         self.assertFalse(self.argv_log.exists())
 
 
+class TestBugFixes(Base):
+    def test_schema_events_no_duplicate_usage_and_accumulates_cost(self):
+        self.with_env()
+        self.patch_env("FAKE_INVALID", "1")
+        self.patch_env("FAKE_COUNTER", str(self.root / "counter-cost.txt"))
+        schema = {"type": "object", "required": ["name", "count"]}
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            summary = hagent.run(self.req(session="s-cost", schema=schema, schema_retries=1, output="events"))
+        finally:
+            sys.stdout = old_stdout
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        usages = [e for e in events if e["event"] == "usage"]
+        self.assertEqual(len(usages), 1)
+        self.assertEqual(usages[0]["cost_usd"], 1.0)
+        self.assertEqual(summary["cost_usd"], 1.0)
+        self.assertEqual(summary["usage"]["input_tokens"], 200)
+
+    def test_schema_zero_retries_emits_no_retry_event(self):
+        self.with_env()
+        self.patch_env("FAKE_INVALID", "1")
+        self.patch_env("FAKE_COUNTER", str(self.root / "counter-zero.txt"))
+        summary = hagent.run(self.req(session="s-zero", schema={"type": "object", "required": ["name"]}, schema_retries=0))
+        self.assertEqual([e for e in summary["events"] if e["event"] == "schema_retry"], [])
+
+    def test_validate_json_edge_cases(self):
+        self.assertTrue(hagent.validate_json(True, {"enum": [1]}))
+        self.assertTrue(hagent.validate_json(0, {"const": False}))
+        defs_schema = {"definitions": {"N": {"type": "integer"}}, "$ref": "#/definitions/N"}
+        self.assertEqual(hagent.validate_json(5, defs_schema), [])
+        self.assertTrue(hagent.validate_json("x", defs_schema))
+        ap_schema = {"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": {"type": "integer"}}
+        self.assertEqual(hagent.validate_json({"a": "ok", "b": 2}, ap_schema), [])
+        self.assertTrue(hagent.validate_json({"a": "ok", "b": "bad"}, ap_schema))
+        cyc = {"$defs": {"A": {"$ref": "#/$defs/A"}}, "$ref": "#/$defs/A"}
+        self.assertTrue(any("cyclic" in e for e in hagent.validate_json({}, cyc)))
+
+    def test_dash_prompt_uses_separator_and_sdk_strict_no_plugins(self):
+        self.with_env()
+        argv, _ = hagent.build_argv(self.req(backend="claude"), "claude", "- bullet", None)
+        self.assertEqual(argv[-2:], ["--", "- bullet"])
+        argv, _ = hagent.build_argv(self.req(backend="maki", sdk=True, permission="strict"), "maki", "", None, session="s1")
+        self.assertIn("--no-plugins", argv)
+        self.assertEqual(argv[argv.index("--session-id") + 1], hagent.maki_session_id("s1"))
+
+    def test_sdk_multiturn_background_usage_not_double_counted(self):
+        self.with_env()
+        self.bin.write_text(FAKE_SDK)
+        self.patch_env("FAKE_SDK_BG_USAGE", "1")
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO('{"message":{"content":"two"},"type":"user"}\n')
+        self.addCleanup(setattr, sys, "stdin", old_stdin)
+        summary = hagent.run_sdk(self.req(backend="maki", sdk=True, session="sdkBg2", prompt="one"))
+        corrected = [e for e in summary["events"] if e.get("corrected")]
+        self.assertEqual([c["cost_usd"] for c in corrected], [0.02, 0.02])
+        self.assertEqual(summary["cost_usd"], 0.04)
+
+    def test_lock_closes_handle_on_contention(self):
+        home = self.home / "locks_clean"
+        first = hagent.SessionLock(home, "my-sess")
+        first.__enter__()
+        self.addCleanup(first.__exit__, None, None, None)
+        second = hagent.SessionLock(home, "my-sess")
+        with self.assertRaises(hagent.SessionLockedError) as ctx:
+            second.__enter__()
+        self.assertTrue(second.handle.closed)
+        self.assertIn("my-sess", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

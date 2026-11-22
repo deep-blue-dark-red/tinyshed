@@ -1908,5 +1908,75 @@ class TestJobListTree(ServerBase):
         self.assertEqual([j["id"] for j in cache.shown("kiddo", True)], [c])  # search hits the child alone: a root
 
 
+class TestBugFixes(LoopbackHost):
+    def test_resolve_prefers_exact_name_over_prefix_and_escapes_like(self):
+        a = t.add_job(self.db, dict(name="a", cmd="true"), jid="b1234567")
+        b = t.add_job(self.db, dict(name="b", cmd="true"), jid="456789ab")
+        c = t.add_job(self.db, dict(name="a_1", cmd="true"), jid="99990000")
+        self.assertEqual(t.resolve(self.db, "b"), b)  # exact name beats 1-char id prefix of a
+        self.assertEqual(t.resolve(self.db, "b1234567"), a)  # exact id always wins
+        self.assertEqual(t.resolve(self.db, "a_1"), c)  # '_' is not a SQL LIKE wildcard
+        with self.assertRaises(t.Fail):
+            t.resolve(self.db, "%")
+        with self.assertRaises(t.Fail):
+            t.resolve(self.db, "")
+
+    def test_move_job_cannot_resurrect_cancelled_job(self):
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.db.execute("UPDATE jobs SET tried=1, cancel=1 WHERE id=?", (jid,))
+        with self.assertRaisesRegex(t.Fail, "being cancelled"):
+            t.move_job(self.db, jid, "h2")
+
+    def test_sync_all_delivers_pinned_released_child_immediately(self):
+        a = t.add_job(self.db, dict(name="parent", cmd="true"), host="h1")
+        c = t.add_job(self.db, dict(name="child", cmd="true"), host="h1", parents=[a])
+        t.sync_host("h1")
+        self.assertEqual(self.host_state(c), None)
+        # parent ends done on host h1; next sync_all ingests it, releases c, and delivers c in the same pass
+        hdb = t.hdb()
+        t.finish(hdb, a, "done", rc=0)
+        hdb.close()
+        with mock.patch.object(t, "par", lambda fn, items: [fn(i) for i in items]):
+            t.sync_all()
+        self.assertEqual(self.host_state(c), "queued")
+
+    def test_fit_gpus_does_not_clamp_non_forced(self):
+        free = {0: [1.0, 24000, 24000]}
+        self.assertIsNone(t.fit_gpus(2, 0, free, force=False))
+        self.assertEqual(t.fit_gpus(2, 0, free, force=True), [[0, 1.0, 24000]])
+
+    def test_parse_gpu_and_battery_edge_cases(self):
+        self.assertIsNone(t.parse_gpu("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."))
+        out = '  "BatteryInstalled" = Yes\n  "MaxCapacity" = 100\n  "CurrentCapacity" = 95\n  "ExternalConnected" = Yes\n  "Amperage" = -150\n  "Voltage" = 12000\n'
+        b = t.parse_battery(out)
+        self.assertEqual(b, dict(pct=95, on_battery=False, eta_min=None, watts=None))
+
+    def test_parse_cores_validation(self):
+        self.assertEqual(t.parse_cores("0,0,1-2"), [0, 1, 2])
+        for bad in ("", "3-1", "0-", "-1", 3):
+            with self.assertRaises(ValueError):
+                t.parse_cores(bad)
+
+    def test_clean_job_staged_none_and_pulls_due_skips_unsent(self):
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        self.db.execute("UPDATE jobs SET state='cancelled', sent=0, stage=? WHERE id=?",
+                        (json.dumps(dict(git="abc", staged=None, stale=["h1"], pull=[["o", "/tmp/o"]], pull_on=["cancelled"])), jid))
+        self.assertEqual(t.pulls_due(self.db), [])
+        self.assertEqual(t.clean_due(self.db), [jid])
+        self.assertEqual(t.clean_job(self.db, jid), [])
+
+    def test_save_contrast_creates_home_and_completions_fixed(self):
+        fresh = os.path.join(self.home, "fresh_dir")
+        with mock.patch.object(t, "HOME", fresh):
+            t.save_contrast(5)
+        self.assertTrue(os.path.exists(os.path.join(fresh, "contrast")))
+        _, sub, public = t.build_parser()
+        fish = t.completion("fish", sub, public)
+        self.assertNotIn("__fish_seen_subcommand_from stats' -a '(tshed _complete hosts)'", fish)
+        self.assertNotIn("__fish_seen_subcommand_from owner' -a '(tshed _complete jobs)'", fish)
+        self.assertIn("__fish_seen_subcommand_from score' -a '(tshed _complete hosts)'", fish)
+        self.assertIn("__fish_seen_subcommand_from pause' -a '(tshed _complete active)'", fish)
+
+
 if __name__ == "__main__":
     unittest.main()

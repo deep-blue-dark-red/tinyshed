@@ -95,9 +95,10 @@ tshed score                   # hosts' CPU/GPU scores: the order host-less jobs 
 ```
 
 `ls --json` fields: `id name host state prio attempt rc cmd created started ended timeout expect
-stall cpus mem_mb peak_mb paused_s stage owner`; running jobs add `cpu_pct` (% of their `-c` cores) and
-`rss_mb`; `progress` (last checkpoint), `done` (0-1), `eta` (seconds left); `ran` (run time of this
-attempt, pauses excluded) or `wait` (time waiting so far).
+stall cpus mem_mb gpus vram_mb adjust cores gpu mem_claim peak_mb paused_s stage owner parents why`;
+running jobs add `cpu_pct` (% of their `-c` cores) and `rss_mb`; `progress` (last checkpoint),
+`beat`, `done` (0-1), `eta` (seconds left); `ran` (run time of this attempt, pauses excluded) or
+`wait` (time waiting so far).
 
 ## submit flags
 

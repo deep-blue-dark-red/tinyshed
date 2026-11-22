@@ -20,10 +20,10 @@ Progress checkpoints: a job writes `DONE/TOTAL message` to $TINYSHED_PROGRESS (o
 
 Callbacks: put functions in ~/.tinyshed/hooks.py (server and/or host), each taking one event dict:
   OnJobQueued OnJobStart OnJobCompletion OnJobError OnJobTimeout OnJobOOM OnJobStalled OnJobLost OnJobCancel
-  OnJobProgress OnJobPaused OnJobResumed OnJobAdjusted  OnCriticalDisk (~ or /tmp under 2G free)
+  OnJobProgress OnJobPaused OnJobResumed OnJobAdjusted OnJobReleased  OnCriticalDisk (~ or /tmp under 2G free)
   OnHostDown OnHostUp (server only)   OnEvent (everything)
 """
-import argparse, bisect, contextlib, fcntl, glob, importlib, json, math, os, re, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, traceback, uuid
+import argparse, bisect, contextlib, fcntl, glob, importlib, io, json, math, os, re, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, traceback, uuid
 
 VERSION = "0.4"
 HOME = os.path.abspath(os.path.expanduser(os.environ.get("TINYSHED_HOME") or "~/.tinyshed"))
@@ -72,10 +72,11 @@ def tx(db):
     db.execute("BEGIN IMMEDIATE")
     try:
         yield db
+        db.execute("COMMIT")
     except BaseException:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
-    db.execute("COMMIT")
 
 
 _hooks, _hooks_mtime, _hook_lock, ECHO = {}, None, threading.Lock(), False
@@ -108,13 +109,32 @@ def fire(ev):
 _zmod = False
 
 
+class _ZstandardAdapter:
+    """Adapt python-zstandard (ZstdCompressor/ZstdDecompressor) to the compression.zstd/pyzstd module interface."""
+    __name__ = "zstandard"
+
+    def __init__(self, mod):
+        self._m = mod
+
+    def compress(self, raw):
+        return self._m.ZstdCompressor().compress(raw)
+
+    def decompress(self, blob):
+        with self._m.ZstdDecompressor().stream_reader(io.BytesIO(blob)) as r:
+            return r.read()
+
+    def open(self, path, mode="rb"):
+        return self._m.open(path, mode)
+
+
 def zmod():
     """A zstd implementation: stdlib (python >= 3.14), pyzstd or zstandard; None means use the zstd binary."""
     global _zmod
     if _zmod is False:
         for name in ("compression.zstd", "pyzstd", "zstandard"):
             try:
-                _zmod = importlib.import_module(name)
+                m = importlib.import_module(name)
+                _zmod = _ZstandardAdapter(m) if not hasattr(m, "compress") and hasattr(m, "ZstdCompressor") else m
                 break
             except ImportError:
                 pass
@@ -138,10 +158,25 @@ def unpack(blob):
     return json.loads(z.decompress(bytes(blob)) if z else subprocess.run(["zstd", "-dqc"], input=bytes(blob), capture_output=True, check=True).stdout)
 
 
+@contextlib.contextmanager
 def zopen(path):
     """Readable stream of a .zst file's decompressed bytes."""
     z = zmod()
-    return z.open(path, "rb") if z else subprocess.Popen(["zstd", "-dqc", path], stdout=subprocess.PIPE).stdout
+    if z:
+        with z.open(path, "rb") as f:
+            yield f
+        return
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    p = subprocess.Popen(["zstd", "-dqc", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        yield p.stdout
+    finally:
+        if p.stdout:
+            p.stdout.close()
+        if p.poll() is None:
+            p.terminate()
+        p.wait()
 
 
 def compress_log(jid):
@@ -159,6 +194,8 @@ def compress_log(jid):
         os.replace(dst + ".tmp", dst)
         os.remove(src)
     except (OSError, subprocess.SubprocessError):
+        with contextlib.suppress(OSError):
+            os.remove(dst + ".tmp")
         pass  # no log, or compression failed: the plain log stays
 
 
@@ -265,11 +302,24 @@ def load_cfg():
 
 
 def parse_cores(s):
+    if not isinstance(s, str) or not s.strip():
+        raise ValueError("empty core list")
     out = []
     for part in s.split(","):
-        a, _, b = part.partition("-")
-        out += range(int(a), int(b or a) + 1)
-    return out
+        if "-" in part:
+            a, _, b = part.partition("-")
+            if not b:
+                raise ValueError("bad range %r" % part)
+            lo, hi = int(a), int(b)
+            if lo < 0 or lo > hi:
+                raise ValueError("bad range %r" % part)
+            out += range(lo, hi + 1)
+        else:
+            v = int(part)
+            if v < 0:
+                raise ValueError("bad core %r" % part)
+            out.append(v)
+    return list(dict.fromkeys(out))
 
 
 def host_cores(cfg):
@@ -297,7 +347,8 @@ def nvidia_smi(*args):
     if not shutil.which("nvidia-smi"):
         return ""
     try:
-        return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, timeout=10).stdout
+        r = subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, timeout=10)
+        return r.stdout if r.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -306,8 +357,9 @@ def gpu_inventory(cfg):
     """{index: memory MB} of the GPUs jobs may claim: every NVIDIA GPU, or only config `gpus` ("0-1", "" = none).
     Asked of nvidia-smi at most once a minute."""
     if time.time() - _gpu_inv[0] > 60:
+        out = nvidia_smi("--query-gpu=index,memory.total,pci.bus_id", "--format=csv,noheader,nounits")
         inv, local = {}, {}
-        for line in nvidia_smi("--query-gpu=index,memory.total,pci.bus_id", "--format=csv,noheader,nounits").splitlines():
+        for line in out.splitlines():
             f = [x.strip() for x in line.split(",")]
             if len(f) == 3 and f[0].isdigit() and f[1].isdigit():
                 inv[int(f[0])] = int(f[1])
@@ -315,7 +367,10 @@ def gpu_inventory(cfg):
                 with contextlib.suppress(OSError, ValueError):
                     with open("/sys/bus/pci/devices/%s:%s/local_cpulist" % (dom[-4:], rest)) as fh:
                         local[int(f[0])] = set(parse_cores(fh.read().strip()))
-        _gpu_inv[:] = [time.time(), inv, local]
+        if not inv and _gpu_inv[1] and not out:  # transient nvidia-smi failure: keep previous cache briefly
+            _gpu_inv[0] = time.time() - 55
+        else:
+            _gpu_inv[:] = [time.time(), inv, local]
     inv = _gpu_inv[1]
     if cfg.get("gpus") is not None:
         allowed = set(parse_cores(cfg["gpus"])) if cfg["gpus"] else set()
@@ -348,11 +403,12 @@ def cpu_topology(cfg):
         except (OSError, ValueError):
             out = {}
             break
-        l3 = None
+        l3, lvl = None, -1
         for idx in sorted(glob.glob(base % c + "cache/index*")):
             with contextlib.suppress(OSError, ValueError):
-                if read(idx + "/level") == "3" or l3 is None:
-                    l3 = min(parse_cores(read(idx + "/shared_cpu_list")))
+                lv = int(read(idx + "/level"))
+                if lv > lvl:
+                    l3, lvl = min(parse_cores(read(idx + "/shared_cpu_list"))), lv
         rank = 0
         for name in ("cpufreq/amd_pstate_prefcore_ranking", "cpu_capacity", "cpufreq/cpuinfo_max_freq"):
             with contextlib.suppress(OSError, ValueError):
@@ -480,7 +536,7 @@ def fit_gpus(want, vram_mb, free, force=False):
     or None if it does not fit now. force: the least claimed GPUs, fit or not."""
     if not free:
         return None
-    n = 1 if want < 1 else min(int(round(want)), len(free))
+    n = 1 if want < 1 else (min(int(round(want)), len(free)) if force else int(round(want)))
     share = min(want, 1.0)
     if force:
         picked = sorted(free, key=lambda i: (-free[i][0], i))[:n]
@@ -501,7 +557,8 @@ def check_cfg(cfg):
     """Reject a config that would break the agent before it reaches disk."""
     if not isinstance(cfg, dict):
         raise Fail("config must be a JSON object")
-    for key, check in (("cores", host_cores), ("gpus", lambda c: c.get("gpus") and parse_cores(c["gpus"])),
+    for key, check in (("cores", lambda c: host_cores(c) or (_ for _ in ()).throw(ValueError("no cores"))),
+                       ("gpus", lambda c: c.get("gpus") and parse_cores(c["gpus"])),
                        ("mem", lambda c: c.get("mem") and size(c["mem"])), ("slack", slack)):
         try:
             check(cfg)
@@ -677,7 +734,7 @@ def job_usage(db):
         pct, b = None, prev.get(r["id"])
         if b and b[2] == r["pid"]:
             span, dcpu = now - b[0], cpu - b[1]
-            if span < 0.5:  # too soon for a reading: keep the old baseline and value
+            if 0 <= span < 0.5:  # too soon for a reading: keep the old baseline and value
                 pct, b2 = b[3], b
             elif span <= 300:
                 pct, b2 = round(max(0.0, 100 * dcpu / (span * ncores)), 1), None
@@ -824,10 +881,16 @@ def run_job(jid):
     """The watchdog. Inherits a held flock on run/<jid>.lock from the agent: lock released == watchdog dead."""
     db = hdb()
     j = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    if j["cancel"]:
+        return finish(db, jid, "cancelled")
     stop = []
     signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
     logp, prog, trace = P("logs", jid + ".log"), P("run", jid + ".progress"), P("run", jid + ".where")
-    log = open(logp, "ab")
+    with open(logp, "ab") as log:
+        _run_job_body(db, j, jid, stop, log, prog, trace)
+
+
+def _run_job_body(db, j, jid, stop, log, prog, trace):
     gpu = json.loads(j["gpu"]) if j["gpu"] else []
     gpu_ids = ",".join(str(g) for g, _, _ in gpu)
     log.write(("=== tshed %s attempt %d cores=%s%s %s ===\n" % (jid, j["attempt"], j["cores"], " gpus=" + gpu_ids if gpu else "",
@@ -980,12 +1043,16 @@ def reconcile(db):
             j = db.execute("SELECT * FROM jobs WHERE id=?", (j["id"],)).fetchone()
             if j["state"] not in ("running", "paused"):  # the watchdog finished normally in the meantime
                 continue
-            try:  # kill the orphaned job, but only if the pid provably still is our job (linux)
-                with open("/proc/%d/environ" % j["pid"], "rb") as e:
-                    if ("TINYSHED_JOB=" + j["id"]).encode() in e.read().split(b"\0"):
-                        kill_session(j["pid"])
-            except (OSError, TypeError):
-                pass
+            if j["pid"]:  # kill the orphaned job, but only if a pid in its session provably still is our job (linux)
+                tag = ("TINYSHED_JOB=" + j["id"]).encode()
+                for pid in [j["pid"]] + [p for p in session_pids(j["pid"]) if p != j["pid"]]:
+                    try:
+                        with open("/proc/%d/environ" % pid, "rb") as e:
+                            if tag in e.read().split(b"\0"):
+                                kill_session(j["pid"])
+                                break
+                    except (OSError, TypeError):
+                        pass
             finish(db, j["id"], "lost", tail=log_tail(j["id"]))
 
 
@@ -1027,8 +1094,8 @@ def schedule(db, cfg, kids):
         mem = min(j["mem_mb"] or 0, ram) if ram else 0
         gpu = None
         if j["gpus"]:
-            if not inv:  # never runs here (no GPUs, or none allowed): it waits without holding anything back
-                continue
+            if not inv or (not j["force"] and j["gpus"] >= 1 and int(round(j["gpus"])) > len(inv)):
+                continue  # never runs here (no GPUs, or too few allowed): it waits without holding anything back
             if j["force"] or not gpu_blocked:
                 gpu = fit_gpus(j["gpus"], j["vram_mb"], gfree, force=bool(j["force"]))
         fits = need <= len(free) and (ram_free is None or mem <= ram_free) and (not j["gpus"] or gpu is not None)
@@ -1153,7 +1220,7 @@ def job_gpu_usage(jobs, gpus, procs, holders=None):
         alone = len(js) == 1 and (holders or {}).get(g, 1) == 1 and g in gpus and load.get(g, set()) <= {js[0]}
         u = out.get(js[0], {}).get(g) if len(js) == 1 else None
         if u is None and g not in seen and alone:  # nothing visible on this GPU (a container): its readings are the job's
-            out.setdefault(js[0], {})[g] = list(gpus[g])
+            out.setdefault(js[0], {})[g] = [gpus[g][0], gpus[g][1] or 0]
         for jid in js:
             u = out.get(jid, {}).get(g)
             if u is not None and u[0] is None:
@@ -1248,6 +1315,9 @@ def adjust(db, cfg, st, ticks=None):
             grow["gpu"] = json.dumps(new)
         if grow:
             set_claims(db, jid, r, "grow", grow, dict(rss_mb=rss, vram_mb={g: u[1] for g, u in g_use.items()}))
+            w["rss"] = max(w["rss"], rss)
+            for g, (_, mb) in g_use.items():
+                w["vram"][g] = max(w["vram"].get(g, 0), mb)
             continue  # the row changed under this window: read it afresh next time
         if now < w["skip"]:
             continue
@@ -1383,10 +1453,10 @@ def per_core_ticks():
     lib = ctypes.CDLL(ctypes.util.find_library("System") or "/usr/lib/libSystem.B.dylib")
     lib.mach_host_self.restype = ctypes.c_uint
     lib.host_processor_info.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
-                                        ctypes.POINTER(ctypes.POINTER(ctypes.c_int)), ctypes.POINTER(ctypes.c_uint)]
+                                        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint)), ctypes.POINTER(ctypes.c_uint)]
     lib.host_processor_info.restype = ctypes.c_int
     lib.vm_deallocate.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t]
-    ncpu, arr, n = ctypes.c_uint(), ctypes.POINTER(ctypes.c_int)(), ctypes.c_uint()
+    ncpu, arr, n = ctypes.c_uint(), ctypes.POINTER(ctypes.c_uint)(), ctypes.c_uint()
     if lib.host_processor_info(lib.mach_host_self(), 2, ctypes.byref(ncpu), ctypes.byref(arr), ctypes.byref(n)):
         return {}
     try:
@@ -1398,7 +1468,7 @@ def per_core_ticks():
     finally:
         with contextlib.suppress(Exception):
             task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
-            lib.vm_deallocate(task, ctypes.cast(arr, ctypes.c_void_p), n.value * ctypes.sizeof(ctypes.c_int))
+            lib.vm_deallocate(task, ctypes.cast(arr, ctypes.c_void_p), n.value * ctypes.sizeof(ctypes.c_uint))
 
 
 def cpu_util(db, cores):
@@ -1423,7 +1493,7 @@ def cpu_util(db, cores):
             idle = sum(cur[c][1] - prev["ticks"][c][1] for c in cur)
             if total > 0 and 0.5 <= span <= 300:
                 pct = round(max(0.0, 100 * (1 - idle / total)), 1)  # >100% is possible only with bad counters
-            elif total == 0 or span < 0.5:
+            elif total == 0 or 0 <= span < 0.5:
                 return prev.get("pct")  # not enough elapsed: keep the old baseline and reading
             # counters went backwards (reboot) or the baseline is stale: fall through to a fresh one
         except (KeyError, TypeError, ValueError):
@@ -1592,7 +1662,7 @@ def parse_battery(out):
     if ma >= 1 << 63:  # some Macs print the signed current as unsigned 64-bit
         ma -= 1 << 64
     return dict(pct=pct, on_battery=on_battery, eta_min=eta if on_battery and 0 < eta < 65535 else None,
-                watts=-ma * mv / 1e6 if ma < 0 and mv else None)
+                watts=-ma * mv / 1e6 if on_battery and ma < 0 and mv else None)
 
 
 def power_parts(db, gpus):
@@ -1625,6 +1695,8 @@ def parse_gpu(line):
     """One nvidia-smi csv line (index, name, util %, mem used MiB, mem total MiB, power W) -> dict; a field the GPU
     does not report ('[N/A]') is None rather than dropping every GPU on the host."""
     f = [x.strip() for x in line.split(",")]
+    if len(f) < 6 or not f[0].isdigit():
+        return None
     num = lambda x: int(x) if x.isdigit() else None
     try:
         watts = float(f[-1])
@@ -1652,9 +1724,10 @@ def status(db, cfg):
     gpus = []
     if shutil.which("nvidia-smi"):
         try:
-            out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,power.draw",
-                                  "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
-            gpus = [parse_gpu(l) for l in out.splitlines() if l.strip()]
+            r = subprocess.run(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,power.draw",
+                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                gpus = [g for g in (parse_gpu(l) for l in r.stdout.splitlines() if l.strip()) if g]
         except (OSError, subprocess.SubprocessError):
             pass
     power = {k: round(v, 1) for k, v in power_parts(db, gpus).items()}
@@ -1671,11 +1744,11 @@ def status(db, cfg):
     for g in gpus:  # what jobs claim of each GPU, next to what it reports
         c = claims.get(g["index"], [0.0, 0])
         g.update(claimed=round(c[0], 4), vram_claimed=c[1])
-    queued = db.execute("SELECT coalesce(sum(cpus),0), coalesce(sum(mem_mb),0), coalesce(sum(gpus),0) FROM jobs WHERE state='queued'").fetchone()
+    queued = db.execute("SELECT coalesce(sum(cpus),0), coalesce(sum(mem_mb),0), coalesce(sum(gpus),0) FROM jobs WHERE state='queued' AND cancel=0").fetchone()
     # in the order schedule() takes them, so the server can replay the per-GPU fit (a sum of shares is not a placement)
     queued_gpu = [[r[0], r[1]] for r in db.execute("SELECT gpus, vram_mb FROM jobs WHERE state='queued' AND gpus>0 AND cancel=0 "
                                                      "ORDER BY force DESC, prio DESC, created, id")]
-    return dict(now=time.time(), version=VERSION, ncpu=os.cpu_count(), cores=len(cores), free=len(cores) - len(used_cores(db)),
+    return dict(now=time.time(), version=VERSION, ncpu=os.cpu_count(), cores=len(cores), free=len(set(cores) - used_cores(db)),
                 load=os.getloadavg()[0], cpu_pct=pct, cpu_ghz=round(ghz, 2) if ghz is not None else None,
                 mem_total_mb=mem_total, mem_avail_mb=mem_avail,
                 mem_used_mb=mem_used_mb, mem_reserved_mb=mem_reserved_mb, jobs=job_live,
@@ -1760,12 +1833,14 @@ def script_pos(pids):
 
 def script_line(path, off):
     """(line number, source text) of the command that ends just before byte off."""
+    if off <= 0 or not os.path.isfile(path):
+        return None, None
     try:
         with open(path, "rb") as f:
             head = f.read(min(off, 64 << 20))
     except OSError:
         return None, None
-    if not head or not os.path.isfile(path):
+    if not head:
         return None, None
     n = head.count(b"\n") + (0 if head.endswith(b"\n") else 1)
     return n, head.rstrip(b"\n").rsplit(b"\n", 1)[-1].decode("utf-8", "replace").strip()
@@ -1870,13 +1945,13 @@ def clean_work(jid):
     """Delete a job's work dir (checkout, pushed files, outputs) and its worktree record in the mirror.
     The snapshot commit stays in the mirror, so the code can always be checked out again."""
     work = P("work", jid)
+    existed = os.path.exists(work)
     with contextlib.suppress(OSError):
         with open(os.path.join(work, ".git")) as f:  # "gitdir: <mirror>/worktrees/<name>"
             mirror = os.path.dirname(os.path.dirname(f.read().split(":", 1)[1].strip()))
         with contextlib.suppress(Fail):
             git_run("--git-dir", mirror, "worktree", "remove", "--force", work)
             git_run("--git-dir", mirror, "worktree", "prune")
-    existed = os.path.exists(work)
     shutil.rmtree(work, ignore_errors=True)
     with contextlib.suppress(OSError):
         os.remove(work + ".checked-out")
@@ -1955,23 +2030,30 @@ def grep_logs(req):
 
 def rpc(req):
     """Everything the server can ask of a host, in one idempotent request."""
-    db, cfg = hdb(), load_cfg()
+    with contextlib.closing(hdb()) as db:
+        return _rpc(db, req)
+
+
+def _rpc(db, req):
+    cfg = load_cfg()
     out = dict(ok=True, host=cfg.get("name"), epoch=meta(db, "epoch"))
     for j in req.get("submit", []):
-        w = db.execute("SELECT gen FROM withdrawn WHERE id=?", (j["id"],)).fetchone()
-        if w and j.get("gen", 0) <= w[0]:  # a late copy of an assignment already withdrawn (or cancelled): never revive it
-            continue
         row = {k: j.get(k, d) for k, d in SPEC.items()}
         env = j.get("env") or {}
         row.update(id=j["id"], state="queued", created=j.get("created") or time.time(),
                    env=env if isinstance(env, str) else json.dumps(env))
         with tx(db):
-            n = db.execute("INSERT OR IGNORE INTO jobs(%s) VALUES(%s)" % (",".join(row), ",".join("?" * len(row))), list(row.values())).rowcount
-            if not n:  # moved away earlier (`withdraw`) and now moved back: queue it again
-                cols = {k: v for k, v in row.items() if k not in ("id", "created")}
-                n = db.execute("UPDATE jobs SET %s, not_before=0, cancel=0, force=0 WHERE id=? AND state='moved'"
-                               % ",".join(k + "=?" for k in cols), list(cols.values()) + [j["id"]]).rowcount
-            ev = emit(db, j["id"], "queued") if n else None
+            w = db.execute("SELECT gen FROM withdrawn WHERE id=?", (j["id"],)).fetchone()
+            if w and j.get("gen", 0) <= w[0]:  # a late copy of an assignment already withdrawn (or cancelled): never revive it
+                ev = None
+            else:
+                n = db.execute("INSERT OR IGNORE INTO jobs(%s) VALUES(%s)" % (",".join(row), ",".join("?" * len(row))), list(row.values())).rowcount
+                if not n:  # moved away earlier (`withdraw`) and now moved back: queue it again
+                    cols = {k: v for k, v in row.items() if k not in ("id", "created")}
+                    n = db.execute("UPDATE jobs SET %s, not_before=0, cancel=0, force=0, ended=NULL, started=NULL, rc=NULL, pid=NULL, "
+                                   "cores=NULL, gpu=NULL, mem_claim=NULL, peak_mb=NULL, progress=NULL, beat=NULL, pause=0, paused_at=NULL, paused_s=0 "
+                                   "WHERE id=? AND state='moved'" % ",".join(k + "=?" for k in cols), list(cols.values()) + [j["id"]]).rowcount
+                ev = emit(db, j["id"], "queued") if n else None
         if ev:
             fire(ev)
     for jid in req.get("cancel", []):
@@ -2135,8 +2217,7 @@ def setup(a):
     if a.home:
         cfg["home"] = None if a.home == "none" else json.loads(a.home)
     host_cores(cfg)  # a malformed --cores fails here, before anything is changed
-    with open(P("config.json"), "w") as f:
-        json.dump(cfg, f)
+    save_cfg(cfg)
     db = hdb()
     stop_agent()  # upgrade: replace the agent; running watchdogs are separate processes and carry on
     detach(["agent"])
@@ -2292,7 +2373,8 @@ def ingest(db, host, epoch, events):
             if h["epoch"]:  # the host's state was wiped: forget its old event log and re-send unfinished jobs
                 db.execute("DELETE FROM events WHERE host=?", (host,))
                 db.execute("UPDATE jobs SET eid=0 WHERE host=?", (host,))
-                db.execute("UPDATE jobs SET sent=0, state='pending' WHERE host=? AND state IN ('queued','running')", (host,))
+                db.execute("UPDATE jobs SET sent=0, tried=0, state='pending' WHERE host=? AND state IN ('queued','running','paused')", (host,))
+                db.execute("UPDATE jobs SET tried=0 WHERE host=? AND sent=0", (host,))
                 events = []  # these were read relative to the stale cursor
             db.execute("UPDATE hosts SET epoch=?, cursor=0 WHERE name=?", (epoch, host))
         for ev in sorted(events, key=lambda e: e["eid"]):
@@ -2322,16 +2404,21 @@ def sync_host(name, extra=None):
 
 def _sync_host(db, name, extra):
     h = db.execute("SELECT * FROM hosts WHERE name=?", (name,)).fetchone()
-    submit, first = [], []  # first: never tried before this attempt
+    if not h:
+        return None
+    submit, first = [], []  # first: (id, gen) never tried before this attempt
+    withdrawing = set((extra or {}).get("withdraw") or ())
 
-    def offer(r):  # tried=1 before the request leaves, conditional on the row still being this assignment:
+    def offer(r):  # tried>0 before the request leaves, conditional on the row still being this assignment:
         # a move in between (new host or gen) wins, and then this copy is never sent
-        if db.execute("UPDATE jobs SET tried=1 WHERE id=? AND host=? AND gen=? AND sent=0 AND cancel=0 AND state='pending'",
+        if db.execute("UPDATE jobs SET tried=tried+1 WHERE id=? AND host=? AND gen=? AND sent=0 AND cancel=0 AND state='pending'",
                       (r["id"], name, r["gen"])).rowcount:
             submit.append(dict(unpack(r["j"]), gen=r["gen"]))
             if not r["tried"]:
-                first.append(r["id"])
+                first.append((r["id"], r["gen"]))
     for r in db.execute("SELECT id, j, stage, gen, tried FROM jobs WHERE host=? AND sent=0 AND cancel=0 AND state='pending'", (name,)).fetchall():
+        if r["id"] in withdrawing:
+            continue
         st = json.loads(r["stage"]) if r["stage"] else None
         if needs_stage(st, name):  # files first: the job is delivered once its work dir is ready on this host
             if STAGE_MODE == "bg":
@@ -2343,34 +2430,41 @@ def _sync_host(db, name, extra):
     cancel = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE host=? AND sent=1 AND cancel=1 AND state NOT IN (%s)"
                                           % ",".join("?" * len(TERMINAL)), (name,) + TERMINAL)]
     # cancelled while a delivery's outcome was unknown: the host may hold it, so it hears the cancel too
-    unsure = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE host=? AND sent=0 AND cancel=1 AND state='pending' AND tried=1", (name,))]
+    unsure = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE host=? AND sent=0 AND cancel=1 AND state='pending' AND tried>0", (name,))]
     req = dict(status=True, after=h["cursor"], submit=submit, cancel=cancel + unsure, **(extra or {}))
     try:
         res = json.loads(remote(h["dest"], ["rpc"], json.dumps(req)))
     except Exception as e:
-        if isinstance(e, Unreached) and first:  # provably never delivered: these may still move without asking the host
-            db.execute("UPDATE jobs SET tried=0 WHERE id IN (%s) AND sent=0" % ",".join("?" * len(first)), first)
+        if isinstance(e, Unreached) and first:  # provably never delivered (and no other sync tried meanwhile): may still move freely
+            for jid, gen in first:
+                db.execute("UPDATE jobs SET tried=0 WHERE id=? AND host=? AND gen=? AND sent=0 AND tried=1", (jid, name, gen))
         err = str(e)[:200] or type(e).__name__
         went_down = db.execute("UPDATE hosts SET err=? WHERE name=? AND err IS NULL", (err, name)).rowcount
         db.execute("UPDATE hosts SET err=? WHERE name=?", (err, name))
         if went_down:
             fire(dict(host=name, job=None, kind="host_down", ts=time.time(), data=dict(err=err)))
         return None
-    for j in submit:  # only if it is still the assignment that was sent (a move may have happened meanwhile)
-        db.execute("UPDATE jobs SET sent=1, state=CASE WHEN state='pending' THEN 'queued' ELSE state END WHERE id=? AND host=? AND gen=?",
+    for j in submit:  # only if it is still the assignment that was sent (a move or cancel may have happened meanwhile)
+        db.execute("UPDATE jobs SET sent=1, state=CASE WHEN state='pending' THEN 'queued' ELSE state END WHERE id=? AND host=? AND gen=? AND cancel=0",
                    (j["id"], name, j["gen"]))
     ingest(db, name, res["epoch"], res.get("events", []))
-    gone = [jid for jid in unsure if jid in res.get("cancelled", {}) and res["cancelled"][jid] is None]
+    gone = [jid for jid in cancel + unsure if jid in res.get("cancelled", {}) and res["cancelled"][jid] is None]
     for jid in gone:  # the host never had it, and now refuses it for good: cancelled without ever starting
+        now = time.time()
         with tx(db):
-            n = db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND host=? AND sent=0 AND state='pending'", (jid, name)).rowcount
+            r = db.execute("SELECT j FROM jobs WHERE id=? AND host=? AND cancel=1 AND state NOT IN (%s)"
+                           % ",".join("?" * len(TERMINAL)), (jid, name) + TERMINAL).fetchone()
+            n = db.execute("UPDATE jobs SET state='cancelled', j=? WHERE id=? AND host=? AND cancel=1 AND state NOT IN (%s)"
+                           % ",".join("?" * len(TERMINAL)), (pack(dict(unpack(r["j"]), ended=now)), jid, name) + TERMINAL).rowcount if r else 0
         if n:
-            fire(dict(host=None, job=jid, kind="cancelled", ts=time.time(), data=dict(id=jid, state="cancelled", final=True)))
+            fire(dict(host=None, job=jid, kind="cancelled", ts=now, data=dict(id=jid, state="cancelled", final=True)))
     if gone:
         release_held(db)
     st = dict(res["status"], skew=res["status"]["now"] - time.time())
-    db.execute("UPDATE hosts SET seen=?, err=NULL, status=? WHERE name=?", (time.time(), json.dumps(st), name))
-    if h["err"]:
+    came_up = db.execute("UPDATE hosts SET seen=?, err=NULL, status=? WHERE name=? AND err IS NOT NULL", (time.time(), json.dumps(st), name)).rowcount
+    if not came_up:
+        db.execute("UPDATE hosts SET seen=?, err=NULL, status=? WHERE name=?", (time.time(), json.dumps(st), name))
+    if came_up:
         fire(dict(host=name, job=None, kind="host_up", ts=time.time(), data=st))
     return res
 
@@ -2392,7 +2486,8 @@ def host_caps(db):
     for h in db.execute("SELECT name, status, cpu_score, gpu_score FROM hosts WHERE err IS NULL AND status IS NOT NULL AND seen>?",
                         (time.time() - 120,)):
         s = json.loads(h["status"])
-        unsent = [unpack(r["j"]) for r in db.execute("SELECT j FROM jobs WHERE host=? AND sent=0 AND state='pending'", (h["name"],))]
+        unsent = [unpack(r["j"]) for r in db.execute("SELECT j FROM jobs WHERE host=? AND sent=0 AND cancel=0 AND state='pending' "
+                                                     "ORDER BY prio DESC, created, id", (h["name"],))]
         claimable = set(s.get("gpu_claimable") or ())  # hosts before GPU claims report none
         gfree = {}
         for g in s.get("gpus") or ():
@@ -2447,7 +2542,8 @@ def dispatch(db):
         if not ok:
             break
         best = max(ok, key=lambda h: rank_key(caps[h], bool(g)))
-        db.execute("UPDATE jobs SET host=? WHERE id=? AND host IS NULL", (best, r["id"]))
+        if not db.execute("UPDATE jobs SET host=? WHERE id=? AND host IS NULL AND state='pending' AND cancel=0", (best, r["id"])).rowcount:
+            continue
         c = caps[best]
         c["cpu"] -= need(c)
         if g:
@@ -2469,15 +2565,19 @@ def par(fn, items):
 
 def sync_all():
     with contextlib.closing(sdb()) as db:
+        held_before = {r[0] for r in db.execute("SELECT id FROM jobs WHERE state='held'")}
         par(sync_host, [r[0] for r in db.execute("SELECT name FROM hosts").fetchall()])
         release_held(db)  # also what another (older) process ingested without releasing: held jobs are few
-        par(sync_host, dispatch(db))
+        released_hosts = ({r[0] for r in db.execute(
+            "SELECT host FROM jobs WHERE id IN (%s) AND host IS NOT NULL AND state='pending' AND sent=0 AND cancel=0"
+            % ",".join("?" * len(held_before)), tuple(held_before))} if held_before else set())
+        par(sync_host, dispatch(db) | released_hosts)
 
 
 # ── file staging (--git / --push before a job starts, --pull after it ends). The server does all copying:
 # git push into a bare mirror per repo on the host + a detached worktree per job, and rsync over the same ssh.
 
-STAGE_RUNTIME = ("staged", "err", "err_at", "pulled", "pull_err", "pull_at", "pulled_to", "stale", "cleaned", "clean_err")
+STAGE_RUNTIME = ("staged", "err", "err_at", "pulled", "pull_err", "pull_at", "pulled_to", "stale", "cleaned", "clean_err", "clean_at")
 SNAPSHOT_MAX_MB = 100  # untracked files a --git snapshot may carry
 _staging, _stage_lock, _pulling = set(), threading.Lock(), threading.Lock()
 # who stages waiting jobs during sync: "bg" (serve, the dashboard: a thread, so sync never blocks on an upload),
@@ -2583,15 +2683,30 @@ def stage_once(db, jid, host, st):
     if st.get("err_at") and time.time() - st["err_at"] < 60:  # retry failed staging once a minute
         return False
     r = db.execute("SELECT j FROM jobs WHERE id=?", (jid,)).fetchone()
-    dest = db.execute("SELECT dest FROM hosts WHERE name=?", (host,)).fetchone()["dest"]
+    h = db.execute("SELECT dest FROM hosts WHERE name=?", (host,)).fetchone()
+    if not r or not h:
+        return False
     try:
-        stage_job(dest, jid, st, unpack(r["j"]).get("cwd"))
+        stage_job(h["dest"], jid, st, unpack(r["j"]).get("cwd"))
     except Exception as e:
         set_stage(db, jid, err="%s: %s" % (host, e), err_at=time.time())
         return False
-    old = st.get("staged")
-    set_stage(db, jid, staged=host, err=None, err_at=None,
-              stale=sorted(set(st.get("stale") or []) | ({old} if old and old != host else set())))
+    with tx(db):  # re-read under lock so a concurrent move to another host is never clobbered
+        cur = db.execute("SELECT host, stage FROM jobs WHERE id=?", (jid,)).fetchone()
+        if not cur:
+            return False
+        cur_st = json.loads(cur["stage"]) if cur["stage"] else {}
+        stale = set(cur_st.get("stale") or [])
+        if cur["host"] != host:
+            stale.add(host)
+            cur_st["stale"] = sorted(stale)
+            db.execute("UPDATE jobs SET stage=? WHERE id=?", (json.dumps(cur_st), jid))
+            return False
+        old = cur_st.get("staged")
+        if old and old != host:
+            stale.add(old)
+        cur_st.update(staged=host, err=None, err_at=None, stale=sorted(stale))
+        db.execute("UPDATE jobs SET stage=? WHERE id=?", (json.dumps(cur_st), jid))
     return True
 
 
@@ -2620,10 +2735,13 @@ def self_ignore(path):
     """A results folder tshed creates inside a git work tree ignores itself, so results never ride along in
     the next --git snapshot (or in a commit)."""
     parent = os.path.dirname(path)
-    inside = subprocess.run(["git", "-C", parent, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
-    if inside.returncode == 0 and subprocess.run(["git", "-C", parent, "check-ignore", "-q", path]).returncode != 0:
-        with open(os.path.join(path, ".gitignore"), "w") as f:
-            f.write("# results pulled by tshed: kept out of git and out of --git snapshots\n*\n")
+    try:
+        inside = subprocess.run(["git", "-C", parent, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+        if inside.returncode == 0 and subprocess.run(["git", "-C", parent, "check-ignore", "-q", path]).returncode != 0:
+            with open(os.path.join(path, ".gitignore"), "w") as f:
+                f.write("# results pulled by tshed: kept out of git and out of --git snapshots\n*\n")
+    except OSError:
+        pass
 
 
 def pull_job(db, jid, to=None, srcs=None):
@@ -2674,7 +2792,7 @@ def pull_job(db, jid, to=None, srcs=None):
 def pulls_due(db):
     """Finished jobs whose --pull has not happened yet (failed pulls are retried once a minute)."""
     out = []
-    for r in db.execute("SELECT id, state, stage FROM jobs WHERE stage IS NOT NULL AND state IN (%s)" % ",".join("?" * len(TERMINAL)), TERMINAL):
+    for r in db.execute("SELECT id, state, stage FROM jobs WHERE stage IS NOT NULL AND sent=1 AND state IN (%s)" % ",".join("?" * len(TERMINAL)), TERMINAL):
         st = json.loads(r["stage"])
         if st.get("pull") and r["state"] in st.get("pull_on", ()) and not st.get("pulled") \
                 and (not st.get("pull_err") or time.time() - (st.get("pull_at") or 0) > 60):
@@ -2686,10 +2804,10 @@ def clean_due(db, ids=None):
     """Ended jobs whose work dir can go: staged files (--git/--push), not --keep-work, not cleaned yet, and
     the --pull for their end state done (or none wanted). Failed cleans are retried once a minute."""
     out = []
-    for r in db.execute("SELECT id, state, stage FROM jobs WHERE stage IS NOT NULL AND state IN (%s)" % ",".join("?" * len(TERMINAL)), TERMINAL):
+    for r in db.execute("SELECT id, state, sent, stage FROM jobs WHERE stage IS NOT NULL AND state IN (%s)" % ",".join("?" * len(TERMINAL)), TERMINAL):
         st = json.loads(r["stage"])
         if (ids is None or r["id"] in ids) and (st.get("git") or st.get("push")) and (st.get("staged") or st.get("stale")) \
-                and not st.get("keep") and not st.get("cleaned") and (st.get("pulled") or not (st.get("pull") and r["state"] in st.get("pull_on", ()))) \
+                and not st.get("keep") and not st.get("cleaned") and (not r["sent"] or st.get("pulled") or not (st.get("pull") and r["state"] in st.get("pull_on", ()))) \
                 and (not st.get("clean_err") or time.time() - (st.get("clean_at") or 0) > 60):
             out.append(r["id"])
     return out
@@ -2699,7 +2817,7 @@ def clean_job(db, jid):
     """Delete a job's work dir on every host that holds a copy (the one it ran on, and any it was moved off)."""
     r = db.execute("SELECT stage FROM jobs WHERE id=?", (jid,)).fetchone()
     st = json.loads(r["stage"])
-    hosts = sorted({st.get("staged")} | set(st.get("stale") or []) - {None})
+    hosts = sorted(({st.get("staged")} | set(st.get("stale") or [])) - {None})
     errs = []
     for host in hosts:
         h = db.execute("SELECT dest FROM hosts WHERE name=?", (host,)).fetchone()
@@ -2820,7 +2938,9 @@ def score_cmd(db, a):
         missing = sorted(set(known) - set(found))
         if missing:
             print("no benchmark for: %s" % ", ".join(missing), file=sys.stderr)
-    elif a.host and (a.cpu is not None or a.gpu is not None or a.clear):
+    elif a.cpu is not None or a.gpu is not None or a.clear:
+        if not a.host:
+            raise Fail("give HOST to set or clear scores")
         if a.clear:
             db.execute("UPDATE hosts SET cpu_score=NULL, gpu_score=NULL, score_src=NULL WHERE name=?", (a.host,))
         for col in ("cpu", "gpu"):
@@ -2934,11 +3054,12 @@ def release_held(db):
                 states[pid] = row[0] if row else None
             bad = next(((pid, st) for pid, st in states.items() if st is None or (st in TERMINAL and st != "done")), None)
             if bad or r["cancel"]:  # cancel: flagged by a process that predates held jobs
+                now = time.time()
                 why = "cancelled" if not bad else "parent %s %s" % (bad[0], "is gone" if bad[1] is None else "ended " + bad[1])
                 n = db.execute("UPDATE jobs SET state='cancelled', cancel=1, j=? WHERE id=? AND state='held'",
-                               (pack(dict(unpack(r["j"]), why=why)), r["id"])).rowcount
+                               (pack(dict(unpack(r["j"]), why=why, ended=now)), r["id"])).rowcount
                 if n:
-                    evs.append(dict(host=None, job=r["id"], kind="cancelled", ts=time.time(),
+                    evs.append(dict(host=None, job=r["id"], kind="cancelled", ts=now,
                                     data=dict(id=r["id"], state="cancelled", final=True, why=why)))
             elif all(st == "done" for st in states.values()):
                 n = db.execute("UPDATE jobs SET state='pending' WHERE id=? AND state='held'", (r["id"],)).rowcount
@@ -2984,12 +3105,17 @@ def stage_spec(a, jid):
         if not os.path.exists(src):
             raise Fail("--push %s: no such file or folder" % src)
         d = os.path.normpath(d or os.path.basename(src.rstrip("/")))
-        if os.path.isabs(d) or d.startswith(".."):
+        if os.path.isabs(d) or d == ".." or d.startswith(".." + os.sep):
             raise Fail("--push %s: DEST must stay inside the job's working directory" % item)
         st.setdefault("push", []).append([src, d, os.path.isdir(src)])
     for item in a.pull:
         src, _, d = item.partition(":")
-        st.setdefault("pull", []).append([src, os.path.abspath(os.path.expanduser(d or "results/{name}/{id}"))])
+        dst = os.path.abspath(os.path.expanduser(d or "results/{name}/{id}"))
+        try:
+            dst.format(name="x", id="x", host="x", state="x")
+        except (KeyError, ValueError, IndexError) as e:
+            raise Fail("--pull %s: bad destination template (%s); allowed placeholders: {name}, {id}, {host}, {state}" % (item, e))
+        st.setdefault("pull", []).append([src, dst])
     if a.pull:
         st["pull_on"] = [x.strip() for x in a.pull_on.split(",") if x.strip()]
     if a.keep_work and st:
@@ -3038,11 +3164,16 @@ def owner_origin(cwd=None, explicit=None):
         o["user"] = os.environ.get("USER") or os.environ.get("LOGNAME")
     given = explicit or os.environ.get("TINYSHED_OWNER")
     if not given:
-        return "-".join(x for x in (agent, root, session) if x), o
+        tail = ("-" + session) if session else ""
+        max_root = max(1, 128 - len(agent) - 1 - len(tail))
+        return "-".join(x for x in (agent, root[:max_root], session) if x)[:128], o
     if not explicit and os.environ.get("TINYSHED_JOB"):
         o["parent"] = os.environ["TINYSHED_JOB"]  # submitted from inside that job, under its owner
     o.update(parse_owner(given) or {})  # an inherited/given id still names its agent session
-    return owner_id(given), o
+    try:
+        return owner_id(given), o
+    except argparse.ArgumentTypeError as e:
+        raise Fail(str(e))
 
 
 _OWNER_RE = re.compile(r"(%s)-(.+)-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -3108,13 +3239,21 @@ def submit(db, argv, stage_now=False):
         raise Fail("--stall-on-log needs --stall DURATION")
     if a.vram and not a.gpus:
         raise Fail("--vram needs --gpus")
+    if a.host and not db.execute("SELECT 1 FROM hosts WHERE name=?", (a.host,)).fetchone():
+        raise Fail("unknown host %r (see: tshed hosts)" % a.host)
+    env = {}
+    for e in a.env:
+        if "=" not in e:
+            raise Fail("-e %r: expected KEY=VAL" % e)
+        k, v = e.split("=", 1)
+        env[k] = v
     if a.gpus:
         check_gpus(db, a.host, a.gpus)
     parents = parent_ids(db, getattr(a, "after", None) or [])
     jid = uuid.uuid4().hex[:8]
     owner, origin = owner_origin(explicit=getattr(a, "owner", None))
     st, cwd = stage_spec(a, jid)
-    spec = dict(name=a.name, cmd=cmd[0] if len(cmd) == 1 else shlex.join(cmd), cwd=cwd, env=dict(e.split("=", 1) for e in a.env),
+    spec = dict(name=a.name, cmd=cmd[0] if len(cmd) == 1 else shlex.join(cmd), cwd=cwd, env=env,
                 prio=a.prio, cpus=a.cpus, mem_mb=a.mem, timeout=a.timeout or 2 * a.expect, retries=a.retries, retry_on=a.retry_on,
                 retry_delay=a.retry_delay, expect=a.expect, stall=a.stall, stall_on_log=int(a.stall_on_log),
                 trace_lines=int(a.trace_lines), work=int(bool(st.get("git") or st.get("push"))), stage=st,
@@ -3182,27 +3321,38 @@ def owner_cmd(db, part, as_json):
 
 
 def cancel(db, jid):
+    now = time.time()
     with tx(db):
         db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (jid,))
-        n = db.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND sent=0 AND tried=0 AND state IN ('pending','held')", (jid,)).rowcount
+        r = db.execute("SELECT j FROM jobs WHERE id=? AND sent=0 AND tried=0 AND state IN ('pending','held')", (jid,)).fetchone()
+        n = db.execute("UPDATE jobs SET state='cancelled', j=? WHERE id=? AND sent=0 AND tried=0 AND state IN ('pending','held')",
+                       (pack(dict(unpack(r["j"]), ended=now)), jid)).rowcount if r else 0
     if n:  # never left the server (one that may have reached a host is cancelled there, at the next sync)
-        fire(dict(host=None, job=jid, kind="cancelled", ts=time.time(), data=dict(id=jid, state="cancelled", final=True)))
+        fire(dict(host=None, job=jid, kind="cancelled", ts=now, data=dict(id=jid, state="cancelled", final=True)))
         release_held(db)  # its dependents go with it
 
 
 def set_prio(db, jid, prio):
-    r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-    if r["sent"]:
-        if sync_host(r["host"], dict(prio={jid: prio})) is None:
-            raise Fail("host %s is unreachable; priority not changed" % r["host"])
-    else:
-        db.execute("UPDATE jobs SET prio=?, j=? WHERE id=? AND sent=0", (prio, pack(dict(unpack(r["j"]), prio=prio)), jid))
+    for _ in range(2):
+        r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        if r["sent"] or r["tried"]:
+            if not db.execute("SELECT 1 FROM hosts WHERE name=?", (r["host"],)).fetchone():
+                raise Fail("host %s is no longer registered" % r["host"])
+            if sync_host(r["host"], dict(prio={jid: prio})) is None:
+                raise Fail("host %s is unreachable; priority not changed" % r["host"])
+            return
+        if db.execute("UPDATE jobs SET prio=?, j=? WHERE id=? AND sent=0 AND tried=0",
+                      (prio, pack(dict(unpack(r["j"]), prio=prio)), jid)).rowcount:
+            return
+    raise Fail("%s kept changing; priority not changed" % jid)
 
 
 def waiting_job(db, jid, what):
     r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
     if r["state"] not in ("held", "pending", "queued"):
         raise Fail("%s is %s: only waiting jobs can be %s" % (jid, r["state"], what))
+    if r["cancel"]:
+        raise Fail("%s is being cancelled and cannot be %s" % (jid, what))
     return r
 
 
@@ -3225,6 +3375,8 @@ def move_job(db, jid, host):
         return
     for _ in range(3):
         if r["host"] and (r["sent"] or r["tried"]):
+            if not db.execute("SELECT 1 FROM hosts WHERE name=?", (r["host"],)).fetchone():
+                raise Fail("host %s is no longer registered" % r["host"])
             res = sync_host(r["host"], dict(withdraw=[jid], withdraw_gen={jid: r["gen"]}))
             if res is None and not r["sent"]:
                 raise Fail("%s may have reached %s (its answer was lost) and %s is unreachable now; not moved, so it cannot "
@@ -3239,7 +3391,8 @@ def move_job(db, jid, host):
         # gen+1: a new assignment, which the old host's tombstone for the old one does not block (moving back)
         if db.execute("UPDATE jobs SET host=?, sent=0, tried=0, gen=gen+1, eid=0, cancel=0, "
                       "state=CASE WHEN state='held' THEN 'held' ELSE 'pending' END "
-                      "WHERE id=? AND host IS ? AND gen=? AND %s" % cond, (host, jid, r["host"], r["gen"])).rowcount:
+                      "WHERE id=? AND host IS ? AND gen=? AND cancel=0 AND state IN ('held','pending','queued','moved') AND %s" % cond,
+                      (host, jid, r["host"], r["gen"])).rowcount:
             return
         r = waiting_job(db, jid, "moved")  # a sync or another move got in between: look again
     raise Fail("%s kept changing while being moved; try again" % jid)
@@ -3259,9 +3412,23 @@ def force_job(db, jid):
         if not able:
             raise Fail("no live host %sto run %s on" % ("with %g GPUs " % g if g and caps else "", jid))
         host = max(able, key=lambda h: (able[h]["cpu"], h))
-        db.execute("UPDATE jobs SET host=? WHERE id=? AND host IS NULL", (host, jid))
+        if not db.execute("UPDATE jobs SET host=? WHERE id=? AND host IS NULL AND state='pending' AND cancel=0", (host, jid)).rowcount:
+            r = waiting_job(db, jid, "forced")
+            host = r["host"] or host
+    if not db.execute("SELECT 1 FROM hosts WHERE name=?", (host,)).fetchone():
+        raise Fail("host %s is no longer registered" % host)
+    st = json.loads(r["stage"]) if r["stage"] else None
+    if needs_stage(st, host):  # stage synchronously before forcing, even from TUI (STAGE_MODE='bg')
+        st.pop("err_at", None)
+        if not stage_once(db, jid, host, st):
+            r2 = db.execute("SELECT stage FROM jobs WHERE id=?", (jid,)).fetchone()
+            err = (json.loads(r2["stage"]) if r2 and r2["stage"] else {}).get("err")
+            raise Fail("staging %s on %s failed%s" % (jid, host, ": " + err if err else ""))
     # one round trip: an undelivered job is submitted, then forced, in the same rpc
-    return host, host_answer(sync_host(host, dict(force=[jid])), "forced", host).get(jid)
+    state = host_answer(sync_host(host, dict(force=[jid])), "forced", host).get(jid)
+    if state is None:
+        raise Fail("%s did not reach %s; not forced" % (jid, host))
+    return host, state
 
 
 def edit_job(db, jid, prio=None, host=False, force=False):
@@ -3285,10 +3452,13 @@ def edit_job(db, jid, prio=None, host=False, force=False):
 def pause_jobs(db, ids, resume=False):
     """Pause (SIGSTOP, cores released) or resume running jobs, one rpc per host. Returns {id: state or error}."""
     op, out, by_host = "resume" if resume else "pause", {}, {}
+    known = {r[0] for r in db.execute("SELECT name FROM hosts")}
     for jid in ids:
         r = db.execute("SELECT host, state, sent FROM jobs WHERE id=?", (jid,)).fetchone()
         if r["state"] not in ("running", "paused") or not r["sent"]:
             out[jid] = "%s: only running or paused jobs can be %sd" % (r["state"], op)
+        elif r["host"] not in known:
+            out[jid] = "host %s is no longer registered" % r["host"]
         else:
             by_host.setdefault(r["host"], []).append(jid)
 
@@ -3324,13 +3494,19 @@ def job_stats(db, names=None, since=0):
 
 
 def resolve(db, prefix):
-    """A job id, from a unique id prefix or else a job name (the unfinished job of that name wins)."""
-    rows = db.execute("SELECT id FROM jobs WHERE id LIKE ?", (prefix + "%",)).fetchall()
-    if not rows:
-        named = [r for r in db.execute("SELECT id, state, j FROM jobs").fetchall() if _blob(r).get("name") == prefix]
+    """A job id, from an exact id, else an exact job name (unfinished wins), else a unique id prefix."""
+    if not prefix:
+        raise Fail("%s: no such job" % prefix)
+    r = db.execute("SELECT id FROM jobs WHERE id=?", (prefix,)).fetchone()
+    if r:
+        return r[0]
+    named = [r for r in db.execute("SELECT id, state, j FROM jobs").fetchall() if _blob(r).get("name") == prefix]
+    if named:
         rows = [r for r in named if r["state"] not in TERMINAL] or named
         if len(rows) > 1:
             raise Fail("%s: %d jobs have this name; use an id (%s)" % (prefix, len(rows), " ".join(r[0] for r in rows[:6])))
+        return rows[0][0]
+    rows = db.execute("SELECT id FROM jobs WHERE substr(id, 1, length(?))=?", (prefix, prefix)).fetchall()
     if len(rows) != 1:
         raise Fail("%s: %s" % (prefix, "ambiguous job id (%s)" % " ".join(r[0] for r in rows[:6]) if rows else "no such job"))
     return rows[0][0]
@@ -3629,6 +3805,7 @@ def current_contrast():
 
 def save_contrast(n):
     n = min(CONTRAST_MAX, max(0.0, float(n)))
+    os.makedirs(HOME, exist_ok=True)
     with open(P("contrast"), "w") as f:
         f.write("%g\n" % n)
     os.environ.pop("TINYSHED_CONTRAST", None)
@@ -3929,8 +4106,9 @@ def scheme_cmd(a):
     for n, d in SCHEMES.items():
         mark = "*" if n == active else " "
         out([("", "%s %-10s " % (mark, n))] +
-            [(styles.get(r, ""), t + " ") for r, t in (("ok", "▶ run"), ("err", "● err"), ("warn", "◌ wait"),
-                                                       ("cancel", "■ can"), ("accent", "◆ accent"), ("host", "host"))])
+            [("\x1b[%sm" % sgr_color(d[r]) if r in d else styles.get(r, ""), t + " ")
+             for r, t in (("ok", "▶ run"), ("err", "● err"), ("warn", "◌ wait"),
+                          ("cancel", "■ can"), ("accent", "◆ accent"), ("host", "host"))])
     if not sch and not a.pairs and not a.clear:
         print("(no overrides; `tshed scheme <preset>` picks one, ROLE=COLOR tweaks it)")
 
@@ -4134,7 +4312,7 @@ class JobList:
 
     @staticmethod
     def search_text(j):
-        return ("%s %s %s %s %s %s" % (j["state"], j["host"], j["id"], j.get("name") or "", j["cmd"], j.get("owner") or "")).lower()
+        return ("%s %s %s %s %s %s" % (j["state"], j["host"] or "(any)", j["id"], j.get("name") or "", j["cmd"], j.get("owner") or "")).lower()
 
     def refresh(self, db, clocks):
         rows = db.execute("SELECT * FROM jobs WHERE rev>? ORDER BY rev", (self.rev,)).fetchall()
@@ -4471,7 +4649,8 @@ def where_lines(w):
                       (BOLD, clean(r["text"])[:120])])
         t = r.get("trace")
         if t:
-            L.append([("", ind), (DIM, "traced "), (HOST, clean(os.path.basename(t["at"].split(":")[0]) + ":" + t["at"].rpartition(":")[2])),
+            f_path, _, f_line = t["at"].rpartition(":")
+            L.append([("", ind), (DIM, "traced "), (HOST, clean(os.path.basename(f_path) + ":" + f_line)),
                       *([(DIM, " in "), ("", " ← ".join(t["funcs"]))] if t["funcs"] else []), ("", "  "), (BOLD, clean(t["cmd"])[:160]),
                       (DIM, "   (%s ago)" % fmt_dur(t["age"], 1))])
     if not w["procs"]:
@@ -4716,7 +4895,8 @@ def tui(interval):
              *([styled(deps_segs(j), W)] if deps_segs(j) else []),
              *([styled(owner_segs(j), W)] if owner_segs(j) else []),
              styled([("", "Cmd: "), (BOLD, clean(j["cmd"]))], W), "─" * W]
-        text = logs[j["id"]][1] if j["id"] in logs else (j.get("tail") or "")  # the event's tail until fetched
+        have = logs.get(j["id"])
+        text = have[1] if have else (j.get("tail") or "")  # the event's tail until fetched
         lines = [clean(l.rsplit("\r", 1)[-1]) for l in text.rstrip("\n").split("\n")] if text else []
         wh = st["where"] if st["where"] and st["where"][0] == j["id"] else None
         if wh:  # the W view replaces the log until W is pressed again
@@ -4733,7 +4913,7 @@ def tui(interval):
         top = last if st["scroll"] is None else max(0, st["scroll"])
         st["rows"] = last  # for scrolling keys
         # until the log arrives, the event's tail of a longer log sits at the bottom, where the log will put it
-        pad = room - len(lines) if j["id"] not in logs and len(text.encode()) >= TAIL_BYTES - 8 and len(lines) < room else 0
+        pad = room - len(lines) if have is None and len(text.encode()) >= TAIL_BYTES - 8 and len(lines) < room else 0
         L.extend([""] * pad)
         for l in lines[top:top + room - pad]:
             L.append((DIM + l[:W] + RESET) if l.startswith(("=== tinyshed", "=== tshed")) else l[:W])
@@ -4835,12 +5015,13 @@ def tui(interval):
                     say("Marks cleared", DIM)
             elif key in ("\r", "\n") + KEYS_RIGHT and cur and not st["detail"]:
                 st.update(detail=cur["id"], fetched=0, scroll=None)
-            elif key == "\x15":
+            elif key == "\x15" and not st["detail"]:
                 st["query"] = ""
             elif key == "R":
                 st["fetched"] = 0
-                if cur and cur["id"] in logs:  # stale but still shown: no flash back to the event's tail
-                    logs[cur["id"]] = (None, logs[cur["id"]][1])
+                have = logs.get(cur["id"]) if cur else None
+                if cur and have:  # stale but still shown: no flash back to the event's tail
+                    logs[cur["id"]] = (None, have[1])
                 say("Refreshing…", DIM)
                 if st["detail"] and st["where"] and st["where"][0] == st["detail"] and cur and cur["host"] in dests:
                     threading.Thread(target=fetch_where, args=(cur, dests[cur["host"]]), daemon=True).start()
@@ -4872,59 +5053,71 @@ def tui(interval):
                 say(msg, GREEN if ok else BOLD_RED)
             elif key == "N":
                 def new(text):
+                    err = io.StringIO()
                     try:
-                        say("Submitted " + submit(db, shlex.split(text)), GREEN)
+                        with contextlib.redirect_stderr(err):
+                            say("Submitted " + submit(db, shlex.split(text)), GREEN)
                     except (SystemExit, Exception) as e:
-                        say("Submit failed: %s" % (e if str(e) not in ("", "2") else "bad arguments"), BOLD_RED)
+                        msg = (err.getvalue().strip().splitlines() or [""])[-1] or (str(e) if str(e) not in ("", "2") else "bad arguments")
+                        say("Submit failed: %s" % msg, BOLD_RED)
                     wake.set()
                 st["prompt"] = ("New job:", "", new)
-            elif key == "S" and (st["marks"] or cur):  # a sub-job: waits for the selected job, or for every marked one
-                parents = sorted(st["marks"]) if st["marks"] else [cur["id"]]
+            elif key == "S" and ((st["marks"] and not st["detail"]) or cur):  # a sub-job: waits for the selected job, or for every marked one
+                use_marks = bool(st["marks"]) and not st["detail"]
+                parents = sorted(st["marks"]) if use_marks else [cur["id"]]
 
-                def sub_job(text, parents=parents):
+                def sub_job(text, parents=parents, use_marks=use_marks):
+                    err = io.StringIO()
                     try:
-                        jid = submit(db, ["--after", ",".join(parents)] + shlex.split(text))
+                        with contextlib.redirect_stderr(err):
+                            jid = submit(db, ["--after", ",".join(parents)] + shlex.split(text))
                         say("Submitted %s after %s" % (jid, " ".join(parents)), GREEN)
-                        st["marks"] = set()
+                        if use_marks:
+                            st["marks"] = set()
                     except (SystemExit, Exception) as e:
-                        say("Submit failed: %s" % (e if str(e) not in ("", "2") else "bad arguments"), BOLD_RED)
+                        msg = (err.getvalue().strip().splitlines() or [""])[-1] or (str(e) if str(e) not in ("", "2") else "bad arguments")
+                        say("Submit failed: %s" % msg, BOLD_RED)
                     wake.set()
                 st["prompt"] = ("New job after %s:" % (" ".join(parents) if len(parents) <= 3 else "%d marked jobs" % len(parents)), "-n ", sub_job)
-            elif key == "K" and st["marks"]:
+            elif key == "K" and st["marks"] and not st["detail"]:
                 live = [j["id"] for j in everything if j["id"] in st["marks"] and j["state"] not in TERMINAL]
+                if not live:
+                    say("None of the %d marked jobs are active" % len(st["marks"]), DIM)
+                else:
+                    def kill_marked(text, live=live):
+                        if text.lower() in ("y", "yes"):
+                            for jid in live:
+                                cancel(db, jid)
+                            st["marks"] = set()
+                            say("Cancelling %d jobs…" % len(live), YELLOW)
+                            wake.set()
+                    skipped = len(st["marks"]) - len(live)
+                    st["prompt"] = ("Cancel %d marked jobs%s? [y/N]:" % (len(live), " (%d already finished, skipped)" % skipped if skipped else ""), "", kill_marked)
+            elif key == "P" and st["marks"] and not st["detail"]:
+                waiting = [j["id"] for j in everything if j["id"] in st["marks"] and j["state"] in ("held", "pending", "queued")]
+                if not waiting:
+                    say("None of the %d marked jobs are waiting" % len(st["marks"]), DIM)
+                else:
+                    def prio_marked(text, waiting=waiting):
+                        try:
+                            n = int(text)
+                        except ValueError:
+                            return say("Priority must be an integer", BOLD_RED)
 
-                def kill_marked(text, live=live):
-                    if text.lower() in ("y", "yes"):
-                        for jid in live:
-                            cancel(db, jid)
-                        st["marks"] = set()
-                        say("Cancelling %d jobs…" % len(live), YELLOW)
-                        wake.set()
-                skipped = len(st["marks"]) - len(live)
-                st["prompt"] = ("Cancel %d marked jobs%s? [y/N]:" % (len(live), " (%d already finished, skipped)" % skipped if skipped else ""), "", kill_marked)
-            elif key == "P" and st["marks"]:
-                waiting = [j["id"] for j in everything if j["id"] in st["marks"] and j["state"] in ("pending", "queued")]
-
-                def prio_marked(text, waiting=waiting):
-                    try:
-                        n = int(text)
-                    except ValueError:
-                        return say("Priority must be an integer", BOLD_RED)
-
-                    def go(tdb):
-                        bad = []
-                        for jid in waiting:
-                            try:
-                                set_prio(tdb, jid, n)
-                            except Fail as e:
-                                bad.append("%s: %s" % (jid, e))
-                        say("Priority %d for %d jobs%s" % (n, len(waiting) - len(bad), "; failed: " + "; ".join(bad) if bad else ""),
-                            BOLD_RED if bad else GREEN)
-                    background(go)
-                skipped = len(st["marks"]) - len(waiting)
-                st["prompt"] = ("Priority for %d marked waiting jobs%s:" % (len(waiting), " (%d not waiting, skipped)" % skipped if skipped else ""), "", prio_marked)
-            elif key == "Z" and (st["marks"] or cur):
-                picked = [j for j in everything if j["id"] in st["marks"]] if st["marks"] else [cur]
+                        def go(tdb):
+                            bad = []
+                            for jid in waiting:
+                                try:
+                                    set_prio(tdb, jid, n)
+                                except Fail as e:
+                                    bad.append("%s: %s" % (jid, e))
+                            say("Priority %d for %d jobs%s" % (n, len(waiting) - len(bad), "; failed: " + "; ".join(bad) if bad else ""),
+                                BOLD_RED if bad else GREEN)
+                        background(go)
+                    skipped = len(st["marks"]) - len(waiting)
+                    st["prompt"] = ("Priority for %d marked waiting jobs%s:" % (len(waiting), " (%d not waiting, skipped)" % skipped if skipped else ""), "", prio_marked)
+            elif key == "Z" and ((st["marks"] and not st["detail"]) or cur):
+                picked = [j for j in everything if j["id"] in st["marks"]] if st["marks"] and not st["detail"] else [cur]
                 stop_ids = [j["id"] for j in picked if j["state"] == "running"]
                 go_ids = [j["id"] for j in picked if j["state"] == "paused"]
                 if not stop_ids and not go_ids:
@@ -4950,37 +5143,44 @@ def tui(interval):
                 shown = {j["id"] for j in jobs}
                 st["marks"] = st["marks"] - shown if shown <= st["marks"] else st["marks"] | shown
                 say("%d marked" % len(st["marks"]), KEY)
-            elif key == "U":
+            elif key == "U" and not st["detail"]:
                 st["marks"] = set()
                 say("Marks cleared", DIM)
-            elif key == "Y" and (st["marks"] or cur):
-                picked = [j for j in everything if j["id"] in st["marks"]] if st["marks"] else [cur]
+            elif key == "Y" and ((st["marks"] and not st["detail"]) or cur):
+                picked = [j for j in everything if j["id"] in st["marks"]] if st["marks"] and not st["detail"] else [cur]
                 try:
                     how = clipboard("\n".join(j["cmd"] for j in picked) + "\n")
                     say("Copied %d command%s to %s" % (len(picked), "s" * (len(picked) != 1), how), GREEN)
                 except Exception as e:
                     say("Copy failed: %s" % e, BOLD_RED)
-            elif key == "E" and st["marks"]:
+            elif key == "E" and st["marks"] and not st["detail"]:
                 picked = [j for j in everything if j["id"] in st["marks"]]
 
                 def rerun(text, picked=picked):
                     text = text.strip()
                     if text and text != "any" and text not in dests:
                         return say("Unknown host %r: Enter keeps each job's host; or any, %s" % (text, ", ".join(dests)), BOLD_RED)
-                    ids = [add_job(db, j, (None if text == "any" else text) if text else j["host"] if j["host"] in dests else None) for j in picked]
-                    st["marks"] = set()
-                    say("Resubmitted %d jobs%s: %s" % (len(ids), " on " + text if text else "", " ".join(ids)), GREEN)
+                    try:
+                        ids = [add_job(db, j, (None if text == "any" else text) if text else j["host"] if j["host"] in dests else None) for j in picked]
+                        st["marks"] = set()
+                        say("Resubmitted %d jobs%s: %s" % (len(ids), " on " + text if text else "", " ".join(ids)), GREEN)
+                    except Fail as e:
+                        say("Rerun failed: %s" % e, BOLD_RED)
                     wake.set()
                 st["prompt"] = ("Rerun %d marked jobs on host [Enter: each job's own | any | %s]:" % (len(picked), " | ".join(dests)), "", rerun)
             elif key == "E" and cur:
-                say("Resubmitted %s as %s" % (cur["id"], add_job(db, cur, cur["host"] if cur["host"] in dests else None)), GREEN)
+                try:
+                    say("Resubmitted %s as %s" % (cur["id"], add_job(db, cur, cur["host"] if cur["host"] in dests else None)), GREEN)
+                except Fail as e:
+                    say("Rerun failed: %s" % e, BOLD_RED)
                 wake.set()
-            elif key == "P" and cur and cur["state"] not in TERMINAL:
+            elif key == "P" and cur and cur["state"] in ("held", "pending", "queued"):
                 def prio(text, jid=cur["id"]):
                     try:
-                        background(set_prio, jid, int(text))
+                        n = int(text)
                     except ValueError:
-                        say("Priority must be an integer", BOLD_RED)
+                        return say("Priority must be an integer", BOLD_RED)
+                    background(lambda tdb, jid=jid, n=n: (set_prio(tdb, jid, n), say("%s: prio %d" % (jid, n), GREEN)))
                 st["prompt"] = ("Priority for %s (now %d):" % (cur["id"], cur["prio"]), "", prio)
             elif key == "F" and cur and cur["state"] in ("pending", "queued"):
                 def force(text, jid=cur["id"]):
@@ -5002,7 +5202,7 @@ def tui(interval):
                 run_fg(argv)
                 if argv[0] == "ssh":
                     say("Used ssh: mosh is not usable on %s (no mosh-server, or UDP 60000-61000 is blocked)" % cur["host"], DIM)
-            elif key in ("\x7f", "\x08"):
+            elif key in ("\x7f", "\x08") and not st["detail"]:
                 st["query"] = st["query"][:-1]
             elif len(key) == 1 and key.isprintable() and not key.isupper() and not st["detail"]:
                 st["query"] += key
@@ -5011,7 +5211,13 @@ def tui(interval):
         pass
     finally:
         stop.set()
+        wake.set()
         screen(False)
+        with contextlib.suppress(Exception):
+            db.close()
+        for pfd in (redraw_r, redraw_w):
+            with contextlib.suppress(OSError):
+                os.close(pfd)
 
 
 # ───────────────────────────────────────────────────────────────── cli
@@ -5048,7 +5254,7 @@ def overview(db, n=30, show_all=False):
         print("no hosts yet: tshed install NAME=DEST ...")
     print(paint("---LS", DIM))
     if jobs:
-        print(paint(job_head(jobs[0].get("tree_w") or 0), BOLD))
+        print(paint(job_head(jobs[0].get("tree_w") or 0)[:width], BOLD))
         for j in jobs[:n - 1]:
             print(styled(job_segs(j), width)) if colors() else out(job_segs(j))
     else:
@@ -5176,7 +5382,7 @@ def build_parser():
     s.add_argument("id")
     s.add_argument("prio", type=int)
     s = sub.add_parser("edit", help="change a waiting job: priority, host, or force it to start now",
-                       description="Edit a pending or queued job. -H moves it to another host ('any' unpins it); a job "
+                       description="Edit a held, pending or queued job. -H moves it to another host ('any' unpins it); a job "
                                    "already queued on a host is withdrawn from there first, only if it has not started. "
                                    "--force starts it right away, ahead of the queue and even on busy cores.")
     s.add_argument("id")
@@ -5247,9 +5453,9 @@ def completion(shell, sub, public):
         for act in sub.choices[name]._actions:
             if act.option_strings and act.dest != "help":
                 flags.append((act.option_strings, act.nargs != 0, act.help))
-            elif act.dest in ("id", "ids"):
-                kind = "active" if name in ("wait", "cancel", "prio", "edit") else "jobs"
-            elif act.dest in ("hosts", "names"):
+            elif act.dest in ("id", "ids") and name != "owner":
+                kind = "active" if name in ("wait", "cancel", "prio", "edit", "pause", "resume") else "jobs"
+            elif act.dest in ("hosts", "host") or (act.dest == "names" and name == "uninstall"):
                 kind = "hosts"
             elif act.dest == "shell":
                 kind = "shells"
@@ -5347,7 +5553,12 @@ def main():
     if a.op == "scheme":
         return scheme_cmd(a)
     zmod()  # fail early, with a clear message, if this machine has no zstd
-    db = sdb()
+    with contextlib.closing(sdb()) as db:
+        return _main_db(db, a)
+
+
+def _main_db(db, a):
+    global ECHO
     known = {r["name"]: r["dest"] for r in db.execute("SELECT name, dest FROM hosts")}
     if a.op == "config":
         return config_cmd(a, known)
@@ -5465,7 +5676,7 @@ def main():
         else:
             width = shutil.get_terminal_size().columns - 1 if colors() else 10 ** 6
             jobs = tree_order(jobs)
-            print(paint(job_head(jobs[0]["tree_w"]), BOLD))
+            print(paint(job_head(jobs[0]["tree_w"])[:width], BOLD))
             for j in jobs:
                 print(styled(job_segs(j), width)) if colors() else out(job_segs(j))
     elif a.op == "show":
@@ -5487,6 +5698,8 @@ def main():
         gd = ["--git-dir", g["store"]] if g.get("store") else ["-C", g["repo"]]
         if subprocess.run(["git", *gd, "cat-file", "-e", g["sha"] + "^{commit}"], capture_output=True).returncode:
             raise Fail("snapshot %s of %s is gone from %s" % (g["sha"][:8], jid, g.get("store") or g["repo"]))
+        if a.stat and not a.diff:
+            raise Fail("--stat needs --diff")
         if a.diff:
             if not g["dirty"]:
                 print("%s ran on %s itself: no uncommitted changes" % (jid, g["sha"][:8]))
@@ -5494,12 +5707,15 @@ def main():
             base = g.get("base") or "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # the empty tree: a repo without commits
             return subprocess.call(["git", *gd, "diff", *(["--stat"] if a.stat else []), base, g["sha"]])
         dst = os.path.abspath(os.path.expanduser(a.dir or "%s-%s" % (unpack(r["j"]).get("name") or "job", jid)))
-        if os.path.exists(dst) and os.listdir(dst):
+        if os.path.exists(dst) and (not os.path.isdir(dst) or os.listdir(dst)):
             raise Fail("%s exists and is not empty" % dst)
         os.makedirs(dst, exist_ok=True)
-        arc = subprocess.Popen(["git", *gd, "archive", g["sha"]], stdout=subprocess.PIPE)
-        tar = subprocess.run(["tar", "-x", "-C", dst], stdin=arc.stdout)
-        if arc.wait() or tar.returncode:
+        with subprocess.Popen(["git", *gd, "archive", g["sha"]], stdout=subprocess.PIPE) as arc:
+            tar = subprocess.run(["tar", "-x", "-C", dst], stdin=arc.stdout)
+            if arc.stdout:
+                arc.stdout.close()
+            arc_rc = arc.wait()
+        if arc_rc or tar.returncode:
             raise Fail("could not extract the snapshot into %s" % dst)
         print("%s code at %s%s → %s" % (jid, g["sha"][:8], " (+uncommitted changes on %s)" % (g.get("base") or "")[:8] if g["dirty"] else "", dst))
     elif a.op == "fetch":
@@ -5583,14 +5799,14 @@ def main():
         for line in where_lines(w):
             out(line)
     elif a.op == "wait":
-        ids = [resolve(db, i) for i in a.ids]
+        ids = list(dict.fromkeys(resolve(db, i) for i in a.ids))
         deadline = time.time() + a.timeout if a.timeout else None
         while True:
             sync_all()
             states = {i: db.execute("SELECT state FROM jobs WHERE id=?", (i,)).fetchone()[0] for i in ids}
             if all(s in TERMINAL for s in states.values()) or (deadline and time.time() > deadline):
                 break
-            time.sleep(a.interval)
+            time.sleep(min(a.interval, max(0.0, deadline - time.time())) if deadline else a.interval)
         pulled = {}
         due = set(pulls_due(db))
         for i in ids:
@@ -5621,6 +5837,7 @@ def main():
         print(jid, "; ".join(edit_job(db, jid, a.prio, host, a.force)))
     elif a.op == "prio":
         jid = resolve(db, a.id)
+        waiting_job(db, jid, "re-prioritised")
         set_prio(db, jid, a.prio)
         print(jid, "prio", a.prio)
     elif a.op == "logs":

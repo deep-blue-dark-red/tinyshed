@@ -37,7 +37,7 @@ keeps every log, and moves your code there and your results back.
   edits included), `--pull` copies its outputs into local folders when it ends.
 - **Inspectable.** `tshed where` shows a running job's process tree, the line each bash script is on
   and python stacks; `grep` searches every log on every host; `stats` gives runtimes per job name.
-- **Tested.** 132 unit tests in one stdlib file, `./run_tests.sh`, done in under two seconds: no ssh, no
+- **Tested.** Comprehensive unit test suite in one stdlib file, `./run_tests.sh`, done in under three seconds: no ssh, no
   daemons, never your live queue. See [Development](#development).
 - **A dashboard** with type-to-filter, multi-select, pause/resume, live logs, attach and themes. It is
   pure Python like the rest (no curses, just escape codes) and answers a key in 3-4 ms. The mouse works
@@ -430,7 +430,7 @@ shows just its uncommitted changes.
 
 ## Inspecting jobs
 
-**`ls` and the dashboard**: `State CPU Prio Host ID Time Progress Try CPU% Mem Name Command`.
+**`ls` and the dashboard**: `State CPU GPU Prio Host ID Time Progress Try CPU% Mem Name Command`.
 
 - `Time` is the run time of the current attempt, without paused time. Waiting jobs show how long they
   have been waiting, in brackets: `(12m 05s)`.
@@ -702,7 +702,7 @@ they are used exactly as given.
 **Unit tests** live in `test_tshed.py` (stdlib `unittest`, nothing to install):
 
 ```sh
-./run_tests.sh                 # all 132, verbose, under two seconds
+./run_tests.sh                 # all unit tests, verbose, under three seconds
 ./run_tests.sh -k Ingest       # only tests whose name contains Ingest; any unittest option works
 ```
 

@@ -88,6 +88,7 @@ tshed stats [NAME...] [--since 30d] [--json]   # per name: runs, done, failed, m
 tshed fetch ID [SRC...] [--to DIR]
 tshed checkout ID [DIR] | --diff [--stat]
 tshed pause ID... / tshed resume ID...   # SIGSTOP + release cores / continue once cores are free
+tshed stall ID... --off / --on            # disable/restore stall-kill, even on a running job
 tshed cancel ID...            tshed prio ID N
 tshed edit ID [-p N] [-H HOST|any] [--force]   # waiting jobs only: re-prioritise, move, start now
 tshed rebalance [HOST] [CANDIDATE...] [-n] [--json]   # move queued jobs off HOST to candidates to reduce completion time
@@ -115,7 +116,7 @@ running jobs add `cpu_pct` (% of their `-c` cores) and `rss_mb`; `progress` (las
 | `-g N` · `--vram 6G` | GPUs to claim: a share of one (`0.25`, others may share the GPU) or a whole number (`1`, `2`); `--vram` per GPU (default: the same share of its memory). The job gets `CUDA_VISIBLE_DEVICES`. A queued job at the front that waits for GPUs keeps every job behind it off the GPUs |
 | `--no-adjust` | keep claims as submitted. By default, after 2 min the host shrinks cores, RAM, GPU share and VRAM claims to peak use / 0.8 (memory claims grow back with use, up to the submitted amount; `-m` stays the kill limit) |
 | `-t 12h` | runtime limit per attempt → state `timeout` |
-| `--stall DUR` | killed as `stalled` after DUR without a checkpoint, counted from start; `0` = off (default with `-x`: 2 × the expected time for the last checkpoint's progress, ≥ 10 s) |
+| `--stall DUR` | killed as `stalled` after DUR without a checkpoint, counted from start; `0` = off (default with `-x`: 2 × the expected time for the last checkpoint's progress, ≥ 10 s, plus any time banked by running ahead of pace; none once the job reports 100%) |
 | `--stall-on-log` | log output also counts as a checkpoint (needs `--stall`) |
 | `--after ID[,ID…]` | `held` until all these jobs ended `done`; a parent that fails for good or is cancelled cancels it (and its own dependents). Parents on other hosts are fine; their files are not shared |
 | `-r N` | retries with doubling backoff; `--retry-on error,lost` (default) may add `timeout,oom,stalled` |
@@ -156,12 +157,12 @@ queued job may wait behind a larger one. In `ls`, a waiting job's Time is in bra
 - The queue is shared with the user and other agents (`tshed ls` shows their jobs too). Every job
   records its owner, detected from your session (`clau-PROJECT-SESSION`): `tshed ls --mine` lists
   yours, the `owner` field in `--json` says whose a job is. Do not pass `--owner` unless asked. Do not
-  cancel, pause, re-prioritise or edit (`prio`/`edit`, including `--force`) jobs you did not submit,
+  cancel, pause, toggle the stall kill, re-prioritise or edit (`prio`/`edit`, including `--force`) jobs you did not submit,
   and do not `tshed install`/`uninstall`, `tshed config --edit`, or edit `~/.tinyshed/hooks.py`, unless asked.
 - For jobs longer than a few minutes, do not block on `tshed wait` without `-t`; report the ID and
   stop, or wait with a timeout and check back. Results are pulled by whichever `wait` sees the job end.
 - `tshed hosts` shows `down` + the ssh error for unreachable hosts, as of the last sync (`seen` in
   `--json`); it never contacts hosts itself, `tshed ls` does. Jobs already on a host keep
-  running while it is unreachable; state and logs catch up on reconnect. `pause`/`resume`/`prio` need
+  running while it is unreachable; state and logs catch up on reconnect. `pause`/`resume`/`prio`/`stall` need
   the host reachable.
 - No hosts listed → nothing is installed yet; ask the user which hosts to use.

@@ -111,6 +111,29 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(t.stall_limit(dict(stall=None, expect=10, ), 0.01), t.STALL_FLOOR)
         self.assertEqual(t.stall_limit(dict(stall=None, expect=0), 0.5), 0)
         self.assertEqual(t.stall_limit(dict(stall=None, expect=100), None), 0)
+        self.assertEqual(t.stall_limit(dict(stall=60, expect=100, stall_off=1), 0.5), 0)  # live toggle wins
+        self.assertEqual(t.stall_limit(dict(stall=None, expect=1000), 0.1, 300), 500)  # time banked ahead of pace
+        self.assertEqual(t.stall_limit(dict(stall=None, expect=1000), 0.1, -300), 200)  # behind pace: no less than the stride
+        self.assertEqual(t.stall_limit(dict(stall=60, expect=1000), 0.1, 300), 60)  # explicit --stall ignores slack
+
+    def test_next_stride(self):
+        # the live case: 30/75 items 1317 s into a 4500 s job, then a slow item. Was killed after 2 x 60 s.
+        last_f, step, slack = t.next_stride(29 / 75, 1 / 75, 0, 30 / 75, 1317, 4500)
+        self.assertAlmostEqual(step, 1 / 75)
+        self.assertAlmostEqual(slack, 1800 - 1317)
+        self.assertAlmostEqual(t.stall_limit(dict(stall=None, expect=4500), step, slack), 120 + 483)
+        self.assertEqual(t.next_stride(0.4, 0.1, 5, 0.4, 99, 100), (0.4, 0.1, 5))  # same DONE: keep the stride
+        self.assertEqual(t.next_stride(0.99, 0.01, 0, 1.0, 99, 100), (1.0, None, 0.0))  # 100%: finishing up, no limit
+        self.assertEqual(t.next_stride(1.0, None, 0, 0.02, 99, 100), (0.02, None, 0.0))  # DONE went back: new phase
+        self.assertAlmostEqual(t.next_stride(0.02, None, 0, 0.04, 99, 100)[1], 0.02)  # judged by the new phase's stride
+
+    def test_stall_parser(self):
+        p, _, _ = t.build_parser()
+        a = p.parse_args(["stall", "j1", "j2", "--off"])
+        self.assertEqual((a.op, a.ids, a.off, a.on), ("stall", ["j1", "j2"], True, False))
+        self.assertTrue(p.parse_args(["stall", "j1", "--on"]).on)
+        with self.assertRaises(SystemExit):
+            p.parse_args(["stall", "j1"])  # one of --off/--on is required
 
     def test_fmt_dur(self):
         for s, want in ((0, "0s"), (7, "5s"), (59, "55s"), (61, "1m 00s"), (3725, "1h 02m"), (90000, "1d 01h"), (None, "0s"), (-5, "0s")):
@@ -163,7 +186,7 @@ class TestHostDb(Base):
         db.close()
         db = t.hdb()
         cols = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
-        self.assertTrue({"force", "name", "expect", "stall", "progress", "pause", "work", "owner", "origin",
+        self.assertTrue({"force", "name", "expect", "stall", "stall_off", "progress", "pause", "work", "owner", "origin",
                          "gpus", "vram_mb", "adjust", "gpu", "mem_claim"} <= cols)
         self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='old1'").fetchone()[0], "queued")
 
@@ -216,10 +239,69 @@ class TestRpc(Base):
         self.assertEqual(t.hdb().execute("SELECT prio FROM jobs WHERE id='j1'").fetchone()[0], 9)
         self.assertEqual(self.fired[-1]["kind"], "update")
 
+    def test_stall_toggle(self):
+        t.rpc(dict(submit=[job("j1", stall=60)]))
+        out = t.rpc(dict(stall_off={"j1": 1}))
+        self.assertEqual(out["stall_toggle"], {"j1": "queued"})
+        db = t.hdb()
+        self.assertEqual(db.execute("SELECT stall, stall_off FROM jobs WHERE id='j1'").fetchone()[:], (60, 1))
+        self.assertEqual(self.kinds(), ["queued", "update"])
+        t.rpc(dict(stall_off={"j1": 1}))  # idempotent: no extra event
+        self.assertEqual(len(self.kinds()), 2)
+        t.rpc(dict(stall_off={"j1": 0}))
+        self.assertEqual(db.execute("SELECT stall_off FROM jobs WHERE id='j1'").fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT stall FROM jobs WHERE id='j1'").fetchone()[0], 60)  # limit kept
+
     def test_revives_dead_agent(self):
         t.agent_alive = lambda: False
         t.rpc({})
         self.assertIn(["agent"], self.launched)
+
+
+class TestStallHeartbeat(Base):
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.home, "run"), exist_ok=True)  # the agent makes it; without it no checkpoint lands
+
+    def test_watchdog_derived_stall_survives_checkpoints(self):
+        """--expect without --stall: the watchdog derives the limit from each checkpoint's step (was KeyError 'expect')."""
+        cmd = 'printf "1/3 a\\n" > "$TINYSHED_PROGRESS"; sleep 1.5; printf "2/3 b\\n" > "$TINYSHED_PROGRESS"; sleep 1.5'
+        t.rpc(dict(submit=[dict(job("w1"), cmd=cmd, expect=3600, stall=None)]))
+        t.run_job("w1")
+        self.assertEqual(t.hdb().execute("SELECT state FROM jobs WHERE id='w1'").fetchone()[0], "done")
+
+    def test_watchdog_no_derived_stall_after_100_percent(self):
+        """A job at TOTAL/TOTAL is finishing up (saving, evaluating): the per-step limit no longer applies."""
+        floor, t.STALL_FLOOR = t.STALL_FLOOR, 1
+        self.addCleanup(setattr, t, "STALL_FLOOR", floor)
+        cmd = 'printf "1/1 all\\n" > "$TINYSHED_PROGRESS" && sleep 4'  # was killed: stall limit 2 x 0.5 s x 1 = 1 s
+        t.rpc(dict(submit=[dict(job("w1"), cmd=cmd, expect=0.5, stall=None)]))
+        t.run_job("w1")
+        self.assertEqual(t.hdb().execute("SELECT state FROM jobs WHERE id='w1'").fetchone()[0], "done")
+
+    def test_agent_refreshes_only_stall_off_jobs(self):
+        db = t.hdb()
+        t.rpc(dict(submit=[job("off", stall_off=1), job("on")]))
+        db.execute("UPDATE jobs SET state='running'")
+        paths = {}
+        for jid in ("off", "on"):
+            p = os.path.join(self.home, "run", jid + ".progress")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write("1/3 epoch")
+            paths[jid] = p
+        before = {jid: os.stat(p).st_mtime_ns for jid, p in paths.items()}
+        time.sleep(0.01)
+        t.keep_stalls_off(db)
+        self.assertGreater(os.stat(paths["off"]).st_mtime_ns, before["off"])
+        self.assertEqual(os.stat(paths["on"]).st_mtime_ns, before["on"])
+        with open(paths["off"]) as f:
+            self.assertEqual(f.read(), "1/3 epoch")  # the checkpoint text is unchanged
+        db.execute("UPDATE jobs SET stall_off=0 WHERE id='off'")
+        after = os.stat(paths["off"]).st_mtime_ns
+        time.sleep(0.01)
+        t.keep_stalls_off(db)
+        self.assertEqual(os.stat(paths["off"]).st_mtime_ns, after)  # toggling back on stops the heartbeat
 
 
 class TestFinish(Base):
@@ -464,6 +546,18 @@ class TestServerJobs(ServerBase):
         self.assertEqual(t.resolve(self.db, "train"), b)  # the unfinished one wins
         with self.assertRaises(t.Fail):
             t.resolve(self.db, "nothing")
+
+    def test_set_stall_off_on_waiting_job(self):
+        jid = self.add("x", stall=120)
+        self.assertEqual(t.set_stall_off(self.db, jid, True), "waiting")
+        blob = t._blob(self.db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone())
+        self.assertEqual((blob["stall"], blob["stall_off"]), (120, 1))
+        self.assertEqual(t.set_stall_off(self.db, jid, False), "waiting")
+        blob = t._blob(self.db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone())
+        self.assertEqual(blob["stall_off"], 0)
+        self.db.execute("UPDATE jobs SET state='done' WHERE id=?", (jid,))
+        with self.assertRaises(t.Fail):
+            t.set_stall_off(self.db, jid, True)
 
     def test_cancel_unsent_job_never_reaches_host(self):
         jid = self.add("x")

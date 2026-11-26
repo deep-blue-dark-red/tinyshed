@@ -25,7 +25,7 @@ Callbacks: put functions in ~/.tinyshed/hooks.py (server and/or host), each taki
 """
 import argparse, bisect, contextlib, fcntl, glob, importlib, io, json, math, os, re, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, traceback, uuid
 
-VERSION = "0.4"
+VERSION = "0.5"
 HOME = os.path.abspath(os.path.expanduser(os.environ.get("TINYSHED_HOME") or "~/.tinyshed"))
 SELF = os.path.abspath(__file__)
 OUT = sys.stdout
@@ -38,10 +38,11 @@ HOOKS = {"queued": "OnJobQueued", "start": "OnJobStart", "done": "OnJobCompletio
          "released": "OnJobReleased", "reallocated": "OnJobReallocated"}
 # job fields that travel server -> host, with defaults
 # stall: None = derived from expect once the job reports a total, 0 = off
+# stall_off: a live toggle that overrides stall (and --stall-on-log) without losing the submitted limit
 # gpus: GPUs claimed (a share of one below 1, else a whole count); vram_mb: per GPU, 0 = the claimed share of its memory
 # adjust: 0 = keep the claims as submitted (no fitting to measured usage)
 SPEC = dict(name=None, cmd=None, cwd=None, env=None, prio=0, cpus=1, mem_mb=0, timeout=0, retries=0,
-            retry_on="error,lost", retry_delay=30, created=None, expect=0, stall=None, stall_on_log=0, trace_lines=0, work=0,
+            retry_on="error,lost", retry_delay=30, created=None, expect=0, stall=None, stall_on_log=0, stall_off=0, trace_lines=0, work=0,
             owner=None, origin=None, gpus=0, vram_mb=0, adjust=1)  # owner: who submitted (owner_origin); origin: JSON of where from
 PROGRESS_EVERY = 30  # seconds: a changed checkpoint becomes a `progress` event at most this often
 DISK_MIN_GB = 2  # free space on ~ or /tmp below this is critical (OnCriticalDisk)
@@ -255,7 +256,7 @@ CREATE TABLE IF NOT EXISTS jobs(
   retries INT, retry_on TEXT, retry_delay REAL, created REAL,
   state TEXT, attempt INT DEFAULT 0, not_before REAL DEFAULT 0, cores TEXT, pid INT, rc INT,
   started REAL, ended REAL, peak_mb INT, cancel INT DEFAULT 0, force INT DEFAULT 0,
-  expect REAL DEFAULT 0, stall REAL, stall_on_log INT DEFAULT 0, progress TEXT, beat REAL, trace_lines INT DEFAULT 0,
+  expect REAL DEFAULT 0, stall REAL, stall_on_log INT DEFAULT 0, stall_off INT DEFAULT 0, progress TEXT, beat REAL, trace_lines INT DEFAULT 0,
   pause INT DEFAULT 0, paused_at REAL, paused_s REAL DEFAULT 0, work INT DEFAULT 0, owner TEXT, origin TEXT,
   gpus REAL DEFAULT 0, vram_mb INT DEFAULT 0, adjust INT DEFAULT 1, gpu TEXT, mem_claim INT);
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, prio DESC, created);
@@ -271,6 +272,7 @@ def hdb():
     have = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
     for col, decl in (("force", "INT DEFAULT 0"), ("name", "TEXT"),  # v0.2 queues predate these
                       ("expect", "REAL DEFAULT 0"), ("stall", "REAL"), ("stall_on_log", "INT DEFAULT 0"),  # and these
+                      ("stall_off", "INT DEFAULT 0"),
                       ("progress", "TEXT"), ("beat", "REAL"), ("trace_lines", "INT DEFAULT 0"),
                       ("pause", "INT DEFAULT 0"), ("paused_at", "REAL"), ("paused_s", "REAL DEFAULT 0"), ("work", "INT DEFAULT 0"),
                       ("owner", "TEXT"), ("origin", "TEXT"),
@@ -880,13 +882,29 @@ def repin(sid, cores):
 STALL_FLOOR = 10  # seconds: the shortest derived stall limit (the watchdog looks once a second)
 
 
-def stall_limit(j, step):
-    """Seconds without a checkpoint before the job counts as stalled; 0 = no limit. Unset --stall with --expect:
-    twice the time the expected rate allows for the progress the last checkpoint made (step = its share of TOTAL),
-    so a job reporting every item, every 1000th item or every 10% is judged by its own stride."""
+def stall_limit(j, step, slack=0.0):
+    """Seconds without a checkpoint before the job counts as stalled; 0 = no limit. stall_off overrides everything.
+    Unset --stall with --expect: twice the time the expected rate allows for the progress the last checkpoint made
+    (step = its share of TOTAL), so a job reporting every item, every 1000th item or every 10% is judged by its stride,
+    plus slack = how far ahead of the expected pace it was at that checkpoint: items are rarely equal, and a job
+    that banked time on cheap ones must not die on the first expensive one. step None (no total yet, or the job
+    reported 100% and is finishing up) = no derived limit; the timeout still applies."""
+    if j.get("stall_off"):
+        return 0
     if j["stall"] is not None:
         return j["stall"]
-    return max(STALL_FLOOR, 2 * j["expect"] * step) if j["expect"] and step else 0
+    return max(STALL_FLOOR, 2 * j["expect"] * step + max(0.0, slack)) if j["expect"] and step else 0
+
+
+def next_stride(last_f, step, slack, f, ran, expect):
+    """Fold a checkpoint at share f of TOTAL, `ran` seconds into the run, into (last_f, step, slack) for stall_limit."""
+    if f >= 1:  # reported complete: what follows (saving, eval) has no stride to judge it by
+        return f, None, 0.0
+    if f > last_f:
+        return f, f - last_f, f * expect - ran
+    if f < last_f:  # DONE went back: a new phase (or a new TOTAL) starts its own count, judged by its first step
+        return f, None, 0.0
+    return last_f, step, slack  # same DONE again: keep the stride
 
 
 def run_job(jid):
@@ -937,7 +955,9 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
     kind, why, peak, tick, paused_at = None, "", 0, 0, None
     beat, seen, logsize = time.monotonic(), None, os.fstat(log.fileno()).st_size  # last checkpoint, progress file identity
     line, saved, saved_at = None, None, 0.0  # checkpoint text, last recorded one
-    last_done, step = 0.0, None  # DONE of the last checkpoint, and the share of TOTAL its step advanced
+    last_f, step, slack = 0.0, None, 0.0  # share of TOTAL at the last checkpoint, the share its step advanced, time banked
+    t0 = time.monotonic()  # start of the run, moved forward by paused time
+    live = {k: j[k] for k in ("stall", "stall_on_log", "stall_off", "expect")}  # stall_limit reads all four; toggles can change while the job runs
 
     def record():
         nonlocal saved, saved_at
@@ -945,7 +965,7 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
         transition(db, jid, "progress", progress=line, beat=time.time())
 
     def poll():  # a checkpoint = any write to the progress file
-        nonlocal seen, beat, line, last_done, step
+        nonlocal seen, beat, line, last_f, step, slack
         with contextlib.suppress(OSError):
             st = os.stat(prog)
             if (st.st_mtime_ns, st.st_ino, st.st_size) != seen:
@@ -955,8 +975,8 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
                 if text:  # empty: a torn write or a bare `touch`, still a heartbeat
                     line = text
                     done, total, _ = parse_progress(text)
-                    if done is not None and total and done > last_done:  # same DONE again: keep the stride
-                        step, last_done = (done - last_done) / total, done
+                    if done is not None and total:
+                        last_f, step, slack = next_stride(last_f, step, slack, done / total, beat - t0, live["expect"])
 
     while kind is None:
         try:
@@ -965,13 +985,17 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
         except subprocess.TimeoutExpired:
             tick += 1
         poll()
-        if j["stall_on_log"]:
+        if tick % 2 == 0:  # `tshed stall` updates these in host.db; pick it up within ~2s
+            r = db.execute("SELECT stall, stall_on_log, stall_off FROM jobs WHERE id=?", (jid,)).fetchone()
+            if r:
+                live.update(stall=r["stall"], stall_on_log=r["stall_on_log"], stall_off=r["stall_off"])
+        if live["stall_on_log"]:
             n = os.fstat(log.fileno()).st_size
             if n != logsize:
                 logsize, beat = n, time.monotonic()
         if line != saved and time.monotonic() - saved_at >= PROGRESS_EVERY:
             record()
-        limit = stall_limit(j, step)
+        limit = stall_limit(live, step, slack)
         if stop:
             kind = "cancelled"
         elif paused_at is not None:  # stopped: no clocks run; wait for cancel or for the agent to hand back cores
@@ -983,13 +1007,13 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
                     repin(p.pid, r["cores"])
                     signal_session(p.pid, signal.SIGCONT)
                     d = time.monotonic() - paused_at
-                    deadline, beat, paused_at = deadline and deadline + d, beat + d, None
+                    deadline, beat, t0, paused_at = deadline and deadline + d, beat + d, t0 + d, None
                     log.write(("=== tshed: resumed after %.0fs, cores=%s %s ===\n" % (d, r["cores"], time.strftime("%F %T"))).encode())
                     log.flush()
         elif deadline and time.monotonic() > deadline:
             kind, why = "timeout", ": ran %.0fs" % j["timeout"]
         elif limit and time.monotonic() - beat > limit:
-            kind, why = "stalled", ": no checkpoint%s for %s" % (" or output" if j["stall_on_log"] else "", "%.0fs" % (time.monotonic() - beat))
+            kind, why = "stalled", ": no checkpoint%s for %s" % (" or output" if live["stall_on_log"] else "", "%.0fs" % (time.monotonic() - beat))
         elif tick % 2 == 0:
             if j["mem_mb"] or tick % 10 == 0:
                 peak = max(peak, tree_rss_mb(p.pid))
@@ -1418,6 +1442,18 @@ def phone_home(db, cfg, st):
     threading.Thread(target=go, daemon=True).start()
 
 
+def keep_stalls_off(db):
+    """Refresh the checkpoint file of jobs with stall_off, including those whose watchdog still runs an older
+    tshed and cannot reload its stall settings. A bare mtime bump keeps the watchdog's beat fresh without
+    changing the checkpoint text, so `tshed stall ID --on` starts the clock from that moment."""
+    for (jid,) in db.execute("SELECT id FROM jobs WHERE state='running' AND stall_off=1"):
+        path = P("run", jid + ".progress")
+        with contextlib.suppress(OSError):
+            with open(path, "ab"):
+                pass
+            os.utime(path, None)
+
+
 def agent():
     lock = try_lock(P("agent.lock"))
     if not lock:
@@ -1433,6 +1469,7 @@ def agent():
             reconcile(db)
             schedule(db, cfg, kids)
             adjust(db, cfg, ast)
+            keep_stalls_off(db)
             phone_home(db, cfg, st)
             check_disk(db)
         except Exception:
@@ -2087,6 +2124,16 @@ def _rpc(db, req):
             out[op + "d"] = {jid: state_of(db, jid) for jid in req[op]}
     for jid, prio in (req.get("prio") or {}).items():
         transition(db, jid, "update", prio=int(prio))
+    if "stall_off" in req:  # toggle the watchdog's stall kill, on a running job too
+        for jid, value in req["stall_off"].items():
+            flag = int(bool(value))
+            with tx(db):
+                n = db.execute("UPDATE jobs SET stall_off=? WHERE id=? AND stall_off<>?", (flag, jid, flag)).rowcount
+                ev = emit(db, jid, "update") if n else None
+            if ev:
+                fire(ev)
+        keep_stalls_off(db)  # start the heartbeat at once, not at the agent's next tick
+        out["stall_toggle"] = {jid: state_of(db, jid) for jid in req["stall_off"]}
     if "force" in req:  # start now, ignoring priority order and free cores; answer each job's state
         for jid in req["force"]:
             with tx(db):
@@ -3380,6 +3427,24 @@ def set_prio(db, jid, prio):
                       (prio, pack(dict(unpack(r["j"]), prio=prio)), jid)).rowcount:
             return
     raise Fail("%s kept changing; priority not changed" % jid)
+
+
+def set_stall_off(db, jid, off):
+    """Toggle stall-kill for a job, waiting or already running. Returns the state on its host (or 'waiting')."""
+    flag = int(bool(off))
+    for _ in range(2):
+        r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        if r["state"] in TERMINAL:
+            raise Fail("%s is %s: only active jobs can have stall-kill toggled" % (jid, r["state"]))
+        if r["sent"] or r["tried"]:
+            if not db.execute("SELECT 1 FROM hosts WHERE name=?", (r["host"],)).fetchone():
+                raise Fail("host %s is no longer registered" % r["host"])
+            got = host_answer(sync_host(r["host"], {"stall_off": {jid: flag}}), "stall_toggle", r["host"])
+            return got.get(jid) or "unknown on %s" % r["host"]
+        if db.execute("UPDATE jobs SET j=? WHERE id=? AND sent=0 AND tried=0",
+                      (pack(dict(unpack(r["j"]), stall_off=flag)), jid)).rowcount:
+            return "waiting"
+    raise Fail("%s kept changing; stall-kill not changed" % jid)
 
 
 def waiting_job(db, jid, what):
@@ -4955,12 +5020,18 @@ def stage_segs(j):
 
 def progress_segs(j):
     """The checkpoint line of `show` and the detail view; empty for jobs that use none of it."""
-    if not (j.get("progress") or j.get("expect") or j.get("stall")):
+    if not (j.get("progress") or j.get("expect") or j.get("stall") or j.get("stall_off")):
         return []
     f, left = job_progress(j)
     stall = j.get("stall")
-    stall = ("%s%s" % (fmt_dur(stall, 1), " (or output)" if j.get("stall_on_log") else "")) if stall \
-        else "2x expected per step (>=10s)" if stall is None and j.get("expect") else "-"
+    if j.get("stall_off"):
+        stall = "off (toggled)"
+    elif stall:
+        stall = "%s%s" % (fmt_dur(stall, 1), " (or output)" if j.get("stall_on_log") else "")
+    elif stall is None and j.get("expect"):
+        stall = "2x expected per step (>=10s) + time ahead of pace"
+    else:
+        stall = "-"
     ago = j["now"] - j["beat"] if j["state"] in ("running", "paused") and j.get("beat") else None
     return [("", "Progress: "), (BOLD, clean(j.get("progress") or "-")),
             *([("", "   Done: "), (NUM, "%d%%" % (100 * f))] if f is not None else []),
@@ -5606,6 +5677,7 @@ EXAMPLES = """examples (tshed = this file, symlinked into PATH):
   tshed submit -n train -H gpu1 -p 5 -c 8 -m 32G -t 12h -r 2 -- python train.py
   tshed ls -a;  tshed show ID;  tshed logs ID;  tshed where ID;  tshed wait ID;  tshed cancel ID
   tshed edit ID -p 9 -H gpu2 --force                  re-prioritise, move, or start a waiting job now
+  tshed stall ID --off; tshed stall ID --on            disable/restore stall-kill, even while a job runs
   tshed theme dracula                                 pick a color theme (tshed theme: list them)
   tshed overview                                      hosts + active jobs, one screen
   tshed config --edit                                 edit this machine's config in $EDITOR
@@ -5709,6 +5781,13 @@ def build_parser():
                                    "every python process.")
     s.add_argument("id")
     s.add_argument("--json", action="store_true", help="the raw answer as JSON")
+    s = sub.add_parser("stall", help="turn stall-kill off/on for a job, even while it runs",
+                       description="With --off, a job is never killed for a stale checkpoint; with --on, the limit it was "
+                                   "submitted with (--stall or -x) applies again. Takes effect within ~2s.")
+    s.add_argument("ids", nargs="+", metavar="ID")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--off", action="store_true", help="keep this job alive when it stops checkpointing")
+    g.add_argument("--on", action="store_true", help="restore the submitted stall limit")
     s = sub.add_parser("pause", help="pause running jobs (SIGSTOP); their cores go back to the queue",
                        description="Stop every process of each job (SIGSTOP) and release its cores, so queued jobs can use them. "
                                    "Memory stays held. Paused time does not count against the timeout, the stall limit or the run time.")
@@ -6076,7 +6155,7 @@ def _main_db(db, a):
                 and (not a.owner or a.owner in (j.get("owner") or "")) and (not mine or j.get("owner") == mine)]
         if a.json:
             keys = ("id", "name", "host", "state", "prio", "attempt", "rc", "cmd", "created", "started", "ended", "peak_mb",
-                    "cpus", "mem_mb", "gpus", "vram_mb", "adjust", "cores", "gpu", "mem_claim", "cpu_pct", "rss_mb", "timeout", "expect", "stall", "progress", "beat", "paused_s", "stage", "owner", "parents", "why")
+                    "cpus", "mem_mb", "gpus", "vram_mb", "adjust", "cores", "gpu", "mem_claim", "cpu_pct", "rss_mb", "timeout", "expect", "stall", "stall_off", "progress", "beat", "paused_s", "stage", "owner", "parents", "why")
             for j in jobs:
                 f, left = job_progress(j)
                 print(json.dumps(dict({k: j.get(k) for k in keys}, done=f, eta=left, **{"wait" if j.get("waiting") else "ran": round(j["t"], 1)})))
@@ -6138,6 +6217,16 @@ def _main_db(db, a):
         for e in errs:
             print("tshed: %s %s" % (jid, e), file=sys.stderr)
         return 1 if errs else 0
+    elif a.op == "stall":
+        rc = 0
+        for jid in [resolve(db, i) for i in a.ids]:
+            try:
+                state = set_stall_off(db, jid, off=a.off)
+                print(jid, "stall-kill off" if a.off else "stall-kill on", "(%s)" % state)
+            except Fail as e:
+                rc = 1
+                print("tshed: %s" % e, file=sys.stderr)
+        return rc
     elif a.op in ("pause", "resume"):
         ids = [resolve(db, i) for i in a.ids]
         rc = 0

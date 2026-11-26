@@ -156,7 +156,7 @@ tshed. With `-x` and a `DONE/TOTAL` (or `PCT%`) checkpoint, a step that takes mo
 the expected time kills the job as `stalled`. The share is measured by what each checkpoint advanced, so
 reporting every item, every 1000th or every 10% all work, and the limit is never below 10 s; `--stall DUR` sets a fixed limit instead. The dashboard's
 Progress column shows percent and ETA. For a command you cannot edit that prints as it works,
-`--stall 15m --stall-on-log` treats its output as the heartbeat. Details: README, Progress checkpoints.
+`--stall 15m --stall-on-log` treats its output as the heartbeat. If a job stops reporting but is still doing useful work, `tshed stall ID --off` disables the kill for that job alone without losing its limit; `tshed stall ID --on` restores it (within ~2 s, running jobs included). Details: README, Progress checkpoints.
 
 ### Pause, search, history
 

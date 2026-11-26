@@ -1,6 +1,6 @@
 [project]
 name = "tshed"
-version = "0.2"
+version = "0.5"
 description = "A minimal priority-queue scheduler for long jobs: one server, N hosts, ssh in between. One file, stdlib only."
 readme = "README.md"
 authors = [

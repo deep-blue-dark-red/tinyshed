@@ -141,7 +141,8 @@ for i, shard in enumerate(shards, 1):
     progress(f"{i}/{len(shards)} {shard}")
 ```
 
-With `-x 3h` and 12 shards, a shard that takes over 2 × 15 min (twice its share of the expected time) kills the job as `stalled` instead of
+With `-x 3h` and 12 shards, a shard that takes over 2 × 15 min (twice its share of the expected time, plus whatever the job
+banked by running ahead of that pace) kills the job as `stalled` instead of
 letting it hang until the timeout. The dashboard shows percent done and an ETA.
 
 ## Commands
@@ -167,6 +168,7 @@ letting it hang until the timeout. The dashboard shows percent done and an ETA.
 | `rebalance [HOST] [CANDIDATE…] [-n] [--json]` | move queued jobs from HOST to K candidate hosts when it reduces overall expected queue completion time |
 | `reallocate [HOST…] [--queued] [--down-after DUR] [-n] [--json]` | move waiting jobs off down hosts to live hosts (on by default after 600s, including queued jobs; configure via `auto_reallocate`, `down_after`, `reallocate_queued` in `config.json`) |
 | `pause ID…` · `resume ID…` | stop a running job and free its cores / continue it when cores are free |
+| `stall ID… --off` · `stall ID… --on` | disable/restore stall-kill on a job, even while it runs; the submitted limit is kept |
 | **inspecting** | |
 | `where ID [--json]` | what a running job is doing: process tree, bash script lines, python stacks. See [Where is it?](#where-is-it) |
 | `grep PATTERN [ID…] [-i] [-l] [--name N] [--state S] [--since 2d] [-m N]` | search job logs on every host in parallel (Python regex); exit 1 if nothing matched |
@@ -386,8 +388,10 @@ outside a job, so scripts run unchanged elsewhere.
 | | stall limit |
 |---|---|
 | `--stall 10m` | 10 min without a checkpoint, counted from the start; `0` = never |
-| `-x` and a `DONE/TOTAL` or `PCT%`, no `--stall` | twice the time the expected rate allows for the progress of the last step, at least 10 s. A job reporting 3% per checkpoint with `-x 1h` gets 2 × 3% × 1 h ≈ 3.6 min per checkpoint, however often it reports |
+| `-x` and a `DONE/TOTAL` or `PCT%`, no `--stall` | twice the time the expected rate allows for the progress of the last step, at least 10 s, plus the time the job is ahead of the expected pace at that checkpoint. A job reporting 3% per checkpoint with `-x 1h` gets 2 × 3% × 1 h ≈ 3.6 min per checkpoint, however often it reports; at 50% after 20 min it has banked 10 min more, so one slow item does not kill it. Once it reports 100% (`N/N`) there is no stall limit (finishing up: saving, evaluating; the timeout still applies), and a DONE that goes back down starts a new phase judged by its own steps |
 | `--stall-on-log` (with `--stall`) | log output also counts: for commands you cannot edit that print as they go |
+
+`tshed stall ID --off` disables the kill for one job without removing its submitted limit; `--on` restores it. It works on running jobs (takes effect within ~2 s) as well as waiting ones: the host keeps the checkpoint's mtime fresh while the toggle is off. `show` says `Stall after: off (toggled)` and `ls --json` has `stall_off`. Like pause/priority, the toggle needs a reachable host.
 
 A stalled job is killed (state `stalled`, retryable). Checkpoints become `progress` events at most
 every 30 s, so a fast loop does not grow the event log. The dashboard's Progress column shows percent
@@ -495,7 +499,7 @@ median is off by more than 50%) and peak memory.
 - **Cancel** (`cancel`, `K`) kills the job's session: TERM, then KILL after 10 s, until none of it is left. It works on paused jobs
   too.
 
-Priority, move, force, pause and resume need the job's host to be reachable. Cancel is remembered and
+Priority, move, force, pause, resume and the stall toggle need the job's host to be reachable. Cancel is remembered and
 delivered when the host comes back.
 
 ## Dashboard

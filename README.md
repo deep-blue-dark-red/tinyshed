@@ -58,7 +58,7 @@ tshed / tshed serve   ── ssh: rpc ──▶   agent ──▶ watchdog ─�
   binary or `pip install pyzstd` / `zstandard`. `install` refuses a host without it.
 - ssh from the server to each host (key-based; `~/.ssh/config` aliases work).
 - On hosts, optionally: `taskset` (core pinning, Linux), `git` and `rsync` (`--git`, `--push`, `--pull`),
-  `mosh-server` (attach), `nvidia-smi` (GPU stats), `py-spy` (python stacks in `where`).
+  `mosh-server` (attach), `nvidia-smi` (GPU stats; Apple Silicon GPUs need nothing), `py-spy` (python stacks in `where`).
 - Linux hosts get everything; macOS works as a host too, without core pinning and with rougher RSS.
 
 ## Quick start
@@ -141,8 +141,7 @@ for i, shard in enumerate(shards, 1):
     progress(f"{i}/{len(shards)} {shard}")
 ```
 
-With `-x 3h` and 12 shards, a shard that takes over 2 × 15 min (twice its share of the expected time, plus whatever the job
-banked by running ahead of that pace) kills the job as `stalled` instead of
+With `-x 3h`, a job that goes 45 min (a quarter of `-x`) without a checkpoint or any output is killed as `stalled` instead of
 letting it hang until the timeout. The dashboard shows percent done and an ETA.
 
 ## Commands
@@ -163,7 +162,8 @@ letting it hang until the timeout. The dashboard shows percent done and an ETA.
 | `show ID` | one job: state, limits, rc, times, progress, code and file status, end of its log |
 | `logs ID [-n BYTES] [-f]` | its captured stdout+stderr; `-f` follows it live on the host (mosh/ssh, interactive) |
 | `wait ID… [-t 2h] [-i 5]` | block until done; exit 0 all done, 1 any failed, 2 timed out. Pulls results of the jobs it waited for |
-| `cancel ID…` · `prio ID N` | |
+| `cancel ID… [-f]` · `prio ID N` | `-f` (force): declare it cancelled at once, for a host that is down; the host still hears the cancel when it comes back |
+| `claim ID [-c N] [-m MEM] [-g G] [--vram V]` | set a job's cores, RAM, GPU share or VRAM by hand, waiting or running; turns auto-fit off for it. See [Claims by hand](#claims-by-hand) |
 | `edit ID [-p N] [-H HOST\|any] [--force]` | change a waiting job: priority, host, or start it now. See [Controlling jobs](#controlling-jobs) |
 | `rebalance [HOST] [CANDIDATE…] [-n] [--json]` | move queued jobs from HOST to K candidate hosts when it reduces overall expected queue completion time |
 | `reallocate [HOST…] [--queued] [--down-after DUR] [-n] [--json]` | move waiting jobs off down hosts to live hosts (on by default after 600s, including queued jobs; configure via `auto_reallocate`, `down_after`, `reallocate_queued` in `config.json`) |
@@ -194,7 +194,7 @@ tshed submit -n NAME [-H HOST] [-p PRIO] [-c CPUS] [-m MEM] [-g GPUS [--vram MEM
 
 | flag | |
 |---|---|
-| `-n NAME` | required: 1-16 printable characters, no spaces; usable instead of the id |
+| `-n NAME` | required: 1-18 printable characters, no spaces; usable instead of the id |
 | `-H HOST` | run on this host. Without it the server places the job on the best-scoring live host with room for it, else the next best (see [Host scores](#host-scores)), at the next sync (any `tshed` command, `serve` or the dashboard) |
 | `-p N` | priority, higher first (default 0) |
 | `-c N` | cores to claim and pin with `taskset` (default 1) |
@@ -204,7 +204,7 @@ tshed submit -n NAME [-H HOST] [-p PRIO] [-c CPUS] [-m MEM] [-g GPUS [--vram MEM
 | `--no-adjust` | keep the claims as submitted instead of fitting them to measured use |
 | `-x 2h` | expected runtime: sets the default timeout and stall limit, gives an ETA. See [Progress](#progress-and-stalls) |
 | `-t 12h` | runtime limit per attempt → `timeout` (default 2 × `-x`, else none) |
-| `--stall DUR` · `--stall-on-log` | kill after DUR without a checkpoint → `stalled`; log output counts as one too |
+| `--stall DUR` | kill after DUR without a checkpoint or output → `stalled` (default with `-x`: a quarter of it, at least 20 min) |
 | `--after ID[,ID…]` | start only once all these jobs (ids, prefixes or names; repeatable) ended `done`. See [Dependencies](#dependencies) |
 | `-r N` · `--retry-on KINDS` · `--retry-delay DUR` | retry up to N times with doubling backoff on `error,lost` (default; add `timeout,oom,stalled` if those are transient for you) |
 | `--git [PATH]` · `--push SRC[:DEST]` · `--pull SRC[:DEST]` · `--pull-on STATES` · `--keep-work` | ship code and files, bring results back. See [Code and results](#code-and-results) |
@@ -216,7 +216,7 @@ tshed submit -n NAME [-H HOST] [-p PRIO] [-c CPUS] [-m MEM] [-g GPUS [--vram MEM
 `CMD` runs on the host through `bash -c`, in a non-login environment: paths are the host's, and
 conda/modules need `bash -lc '…'`. Quote it as one argument if it has shell syntax:
 `-- 'make 2>&1 | tail'`. Jobs see `TINYSHED_JOB`, `TINYSHED_ATTEMPT`, `TINYSHED_CORES` and
-`TINYSHED_PROGRESS` (and `TINYSHED_OWNER`), and `~/.tinyshed/bin` first on `PATH` (so `tshed progress` works on every host).
+`TINYSHED_PROGRESS`, `TINYSHED_COUNT` (and `TINYSHED_OWNER`), and `~/.tinyshed/bin` first on `PATH` (so `tshed progress` works on every host).
 A job with `-g` also gets `CUDA_VISIBLE_DEVICES` and `TINYSHED_GPUS` (its GPUs' indices) and `CUDA_DEVICE_ORDER=PCI_BUS_ID`,
 so CUDA numbers GPUs as `nvidia-smi` does.
 
@@ -257,8 +257,9 @@ no room in dispatch, and is checked each time the server learns a job ended (pul
 
 `ls`, `overview` and the dashboard draw the dependencies as a tree in the rows: a child sits under its
 first parent that is listed in the same section (unfinished or finished), `├─ train`, `└─ report`, so a
-running child never sinks among finished jobs. The Name column widens by the deepest prefix in the list, so
-names are never cut (past 6 levels the prefix is cut to `…`). A job with several parents appears once, under
+running child never sinks among finished jobs. The Name column is 18 characters, prefix included: the prefix
+takes room from the name, which is cut to fit (past 4 levels the prefix is cut to `…`, so a name keeps at least
+6 characters). A blank line separates the unfinished jobs from the finished ones (the ones `H` hides). A job with several parents appears once, under
 the first; `show` lists them all (`After:`).
 
 **States.** `held` (on the server, waiting for `--after` parents) → `pending` (on the server: not placed yet,
@@ -305,7 +306,20 @@ cores first. On bigd (Ryzen 9 3900X: four CCXs of 3 cores, threads N and N+12), 
 `-g 1 -c 2` job on CPUs 0,1 (the fastest CCX), a `-c 3` job on 9-11 (one whole CCX at the slow end), and twelve
 `-c 1` jobs on twelve different physical cores. Where sysfs says nothing (macOS, VMs that hide their
 topology) every CPU counts as its own core in one group: CPUs in order, as before. `hosts --json` has
-`topology`: the L3 groups and whether cores have SMT siblings.
+`topology`: the L3 groups, whether cores have SMT siblings and whether the host pairs them (below).
+
+**SMT placement per host.** Step 1 spreads by default: one thread per physical core, so a `-c 16` job on
+mina-llama (Ryzen 9 9955HX: CPU N and N+16 share a core, CCD0 = 0-7,16-23) gets `0-15`, sixteen cores over
+both CCDs. With `"smt": "pair"` in the host's `config.json`, step 1 takes every thread of a core before the
+next core and counts groups in threads, so the same job gets `0-7,16-23`: one CCD, one L3, both threads of
+its 8 cores. Pair suits work that synchronises often or shares a working set in L3; spread suits work bound
+by each core's execution units (two threads of a core share them). Shrinking a claim follows the same mode
+(pair keeps whole cores). Switch it with `L` in the dashboard (prompts for the host, the selected job's host
+filled in), or `tshed config --host HOST --edit`. The agent reloads config every second, and when the mode
+changes it re-places the running jobs at once: each keeps its CPU count, picks again in scheduling order and is
+re-pinned live (every thread, `sched_setaffinity`), with an `adjust` event (`why: smt pair` / `smt spread`). A
+paused job gets the new placement when it resumes. `hosts` shows `SMT paired` in Notes while it is on. It
+changes nothing on hosts without SMT siblings.
 
 ### Fitting claims to use
 
@@ -328,12 +342,26 @@ fitted below what was asked; `show` prints both.
 
 - Cores and GPU share only shrink. RAM and VRAM claims grow back as soon as use passes them, up to what
   was submitted, so the host never counts on memory a job holds.
-- The `-m` RSS limit stays as submitted: fitting frees the claim for scheduling, not the job's headroom.
+- The `-m` RSS limit stays as submitted: fitting frees the claim for scheduling, not the job's headroom
+  (`tshed claim -m` changes it).
 - GPU claims are fitted only once the job is seen using its GPU (256 MB of VRAM or any utilization), so a
   job that preprocesses on the CPU first keeps its GPU. CPU claims have no such guard: a job that runs
   single-threaded for its first two minutes keeps 2 cores afterwards. Use `--no-adjust` for jobs whose use
-  comes in phases.
-- GPU utilization is per process (`nvidia-smi pmon`), so other work on the GPU, inside tshed or not, is
+  comes in phases, or give the claims back by hand.
+
+### Claims by hand
+
+`tshed claim ID -c 8 -m 32G` (or `G` in the dashboard, which opens the job's current claims to edit) sets
+what a job claims. Any of `-c` cores, `-m` RAM, `-g` GPU share and `--vram` per GPU; leave out what stays.
+
+- A waiting job starts with the new claims.
+- A running job gets them at once if its host has them free: cores are added from the free ones (or
+  dropped) and the job is re-pinned; `-m` is its new RAM claim and RSS limit. Otherwise nothing changes
+  and the answer says what is free.
+- A running job keeps the GPUs it holds: only the share of one GPU and the VRAM change, not the count.
+- Auto-fit is turned off for the job (as with `--no-adjust`), so what you set stays. Each change is an
+  `adjust` event with `why: user`.
+- GPU utilization is per process (`nvidia-smi pmon`; Apple Silicon: GPU time per Metal client, see Limits), so other work on the GPU, inside tshed or not, is
   not charged to the job; a process `pmon` shows `-` for ran no kernel in its sample. Where `nvidia-smi`
   cannot see the job's pids (inside a container) or reports no per-process SM %, the GPU's own readings
   stand in, but only for a job alone on its GPU with nothing else loading it; otherwise the share is not fitted.
@@ -382,14 +410,15 @@ printf '%d/%d %s\n' "$i" "$n" "$f" > "$TINYSHED_PROGRESS"   # the same without p
 ```
 
 Every write is a checkpoint, even an empty one: the watchdog checks the file's mtime, inode and size
-every second, so a torn write still counts and nothing needs locking. `tshed progress` does nothing
+every second, so a torn write still counts and nothing needs locking. Output to stdout/stderr counts too:
+a job that prints is not stalled. `tshed progress` does nothing
 outside a job, so scripts run unchanged elsewhere.
 
 | | stall limit |
 |---|---|
-| `--stall 10m` | 10 min without a checkpoint, counted from the start; `0` = never |
-| `-x` and a `DONE/TOTAL` or `PCT%`, no `--stall` | twice the time the expected rate allows for the progress of the last step, at least 10 s, plus the time the job is ahead of the expected pace at that checkpoint. A job reporting 3% per checkpoint with `-x 1h` gets 2 × 3% × 1 h ≈ 3.6 min per checkpoint, however often it reports; at 50% after 20 min it has banked 10 min more, so one slow item does not kill it. Once it reports 100% (`N/N`) there is no stall limit (finishing up: saving, evaluating; the timeout still applies), and a DONE that goes back down starts a new phase judged by its own steps |
-| `--stall-on-log` (with `--stall`) | log output also counts: for commands you cannot edit that print as they go |
+| `--stall 10m` | 10 min without a checkpoint or output, counted from the start; `0` = never |
+| `-x`, no `--stall` | a quarter of `-x`, at least 20 min, without a checkpoint or output, counted from the start |
+| neither | no stall limit; the timeout still applies |
 
 `tshed stall ID --off` disables the kill for one job without removing its submitted limit; `--on` restores it. It works on running jobs (takes effect within ~2 s) as well as waiting ones: the host keeps the checkpoint's mtime fresh while the toggle is off. `show` says `Stall after: off (toggled)` and `ls --json` has `stall_off`. Like pause/priority, the toggle needs a reachable host.
 
@@ -398,6 +427,27 @@ every 30 s, so a fast loop does not grow the event log. The dashboard's Progress
 and ETA (amber when the ETA runs past the timeout), and `ls --json` has `progress`, `done` and `eta`.
 Checkpoint after each unit of work, never from a background `while sleep` loop: that keeps a hung job
 looking alive.
+
+### Throughput (tok/s, FLOP/s)
+
+A job that counts something (tokens, FLOPs, samples) reports the running total, and tshed turns it into a rate:
+
+```sh
+tshed progress "$step/$steps" "loss=$loss" --count "$tokens" --unit tok   # cumulative count, one-word unit
+tshed progress --count "$flops" --unit flop                               # count alone: the checkpoint stays as it was
+printf '%s tok\n' "$tokens" > "$TINYSHED_COUNT"                          # the same without python: `NUMBER [UNIT]`
+```
+
+The watchdog samples the counter file every second, on the job's own running time (time paused does not
+count). `rate` is measured over the last 60 s of running time (or all of it, if the job has run for less),
+`rate_avg` from the first count to the latest, so setup before the first count is left out. A count that
+goes down (say, a retry that counts from 0) starts both over. Each attempt starts without a count. A write to the
+counter file is a checkpoint too.
+
+The Rate column (`ls`, dashboard) shows `rate` per second while a job runs and `rate_avg` once it is paused or over, in
+four characters with an SI prefix (`12k`, `1.2M`); the unit is in `show`. `show` adds `Count`, `Rate` and `Avg`, and `ls --json` has `cnt`, `cnt_unit`, `rate` and
+`rate_avg` (per second). Like checkpoints, rates reach the server at most every 30 s, and the first rate at once.
+For MFU, divide a `--unit flop` rate by the host's peak; tshed does not know peaks.
 
 ## Code and results
 
@@ -436,12 +486,20 @@ shows just its uncommitted changes.
 
 ## Inspecting jobs
 
-**`ls` and the dashboard**: `State CPU GPU Prio Host ID Time Progress Try CPU% Mem Name Command`.
+**`ls` and the dashboard**: `State CPU GPU Prio Host Name Time Progress Try CPU% GPU% Rate Mem ID Command`.
 
 - `Time` is the run time of the current attempt, without paused time. Waiting jobs show how long they
   have been waiting, in brackets: `(12m 05s)`.
+- `Rate` is the job's throughput per second from `tshed progress --count`: the current rate while it runs, the
+  average once it is paused or over, in four characters (`12k`, `1.2M`; the unit is in `show`); `-` for jobs that count nothing (see [Throughput](#throughput-toks-flops)).
 - `CPU%` is the CPU time of the job's process tree over elapsed time × reserved cores: a 2-core job
   with one busy thread reads 50%.
+- `GPU%` is a running GPU job's utilization as a percent of the GPU share it holds: its GPUs' utilization (each in
+  % of the whole GPU) summed, over its shares. 20% busy on a `-g 0.25` share reads 80%; two whole GPUs at 100% and
+  50% read 75%. Amber above 105%: shares are not enforced, so the job is taking more than it claims. Sampled every
+  5 s (`nvidia-smi`, per process, as auto-fit reads it; Apple Silicon: see GPU claims). On Apple Silicon every
+  running job gets a GPU%, `-g` or not: without a claim it is in % of the whole GPU. `-` for jobs without a GPU
+  (elsewhere), or while no reading is attributable to the job. `ls --json` has `gpu_pct`.
 - `Mem` is the tree's live RSS against its `-m` limit (`0.3/3.2G`), red above 90%. Finished jobs show
   their peak.
 - `ls --json` adds every field: `ran`/`wait`, `progress`, `done`, `eta`, `paused_s`, `stage`, …
@@ -500,7 +558,9 @@ median is off by more than 50%) and peak memory.
   too.
 
 Priority, move, force, pause, resume and the stall toggle need the job's host to be reachable. Cancel is remembered and
-delivered when the host comes back.
+delivered when the host comes back; `cancel -f` instead declares the job cancelled on the server at once — for a host
+that is down — and the cancel is still delivered when the host returns, so its copy there is killed too. If the job
+really finished while the host was away, its own events win when they arrive.
 
 ## Dashboard
 
@@ -519,12 +579,14 @@ Capital letters are commands:
 | `S` | sub-job: a new job `--after` the selected job, or after every marked one (`X`); type `NAME -- CMD` and any other `submit` flags |
 | `K` `E` `P` | cancel / rerun / priority |
 | `F` `M` | force-start / move to another host (waiting jobs) |
+| `G` | claims: edit the job's cores, RAM, GPU share and VRAM (`-c 8 -m 32G`), running jobs too; auto-fit turns off for it |
 | `Z` | pause a running job, resume a paused one |
 | `W` | where: process tree and script lines of the selected job (`W` again: back to the log) |
 | `A` `O` | follow the job's log on its host / a shell there (mosh, else ssh) |
 | `X`, ctrl-click, `Ctrl-A`, `U` | mark a job (and move down), toggle a row, mark everything shown, clear marks |
 | `Y` | copy the commands of the marked jobs (or the selected one) to the clipboard |
 | `H` `R` `C` | hide finished jobs / refresh / edit this machine's config |
+| `L` | switch a host's SMT placement between spread (one thread per core first) and pair (both threads of a core first, one L3 group); see [Which cores](#which-cores) |
 | `T` `B` `D` | next theme / more / less contrast |
 | `Q`, `Esc` | quit (`Esc` first clears the filter, then the marks) |
 
@@ -616,7 +678,7 @@ hooks need something listening: `serve`, the dashboard, or phone-home.
 - **`Disk free`** is free GB on the host's home and `/tmp` (`451~ 42t`, `12T` from 10 000 GB); a path that cannot be
   stat'ed is left out (`18~`), an empty cell means neither was reported. Red, plus an `OnCriticalDisk`
   event per host, while either stays under 2 GB (re-warned hourly until it recovers).
-- **`GPU`** is NVIDIA utilization and memory used / total per GPU, on one line, in index order. One GPU
+- **`GPU`** is utilization and memory used / total per GPU (NVIDIA, or an Apple Silicon GPU), on one line, in index order. One GPU
   also shows its index (`88% 9.1/12G :0`); several are separated by `|` (`88% 9.1/12G | 0% 0.3/24G`),
   and the column widens to fit the host with the most. Models, power and what jobs claim (`claimed` share,
   `vram_claimed` MB) per GPU are in `hosts --json`.
@@ -690,8 +752,15 @@ they are used exactly as given.
 
 - The memory limit is enforced by polling, not cgroups: a fast allocator can overshoot before it is
   killed. Shared pages are counted once per process.
-- GPU claims cover NVIDIA GPUs (`nvidia-smi`). A job without `-g` is not stopped from using a GPU: it just
-  claims none, so tshed may put a `-g` job on the same GPU.
+- GPU claims cover NVIDIA GPUs (`nvidia-smi`) and Apple Silicon GPUs (`ioreg`, no root). An Apple GPU is GPU 0,
+  named like `Apple M4 Pro (20-core GPU)`; its memory is unified, so its total is 75% of RAM (about what Metal lets
+  GPU allocations reach) and its "used" is the memory GPU work has in use, desktop included. Its utilization (the
+  host's GPU cell) is the driver's `Device − Renderer − Tiler Utilization %` (`IOAccelerator`), at least 0: the busy
+  time that is not the graphics pipeline. Per process, tshed reads each Metal client's `accumulatedGPUTime`
+  (`AGXDeviceUserClient`, keyed by client id, creator pid): a process's GPU% is the GPU time its clients accumulated
+  since the previous sample over the time between samples, and a job's is its processes' sum. Memory in use is
+  split between processes by those shares. `CUDA_VISIBLE_DEVICES` does nothing there; MPS jobs just use the GPU. A job without `-g` is not stopped from using a GPU: it just claims none, so tshed may put a
+  `-g` job on the same GPU.
 - Claims are bookkeeping plus `CUDA_VISIBLE_DEVICES`, not cgroups or MPS: a job that uses more GPU or VRAM
   than it claimed slows down or out-of-memories its neighbours.
 - Core pinning (`taskset`) and process-tree RSS via `/proc` are Linux features. On macOS hosts jobs

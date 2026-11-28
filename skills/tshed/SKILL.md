@@ -11,14 +11,13 @@ those are interactive.
 
 ## Requirements for every job you enqueue
 
-1. **A name**: `-n NAME`, 1-16 characters, no spaces, short and descriptive (`-n bert-ft-lr3`).
+1. **A name**: `-n NAME`, 1-18 characters, no spaces, short and descriptive (`-n bert-ft-lr3`).
 2. **The expected total runtime in seconds**: `-x SECONDS` (e.g. `-x 5400` for 1.5 h). Estimate it
    from earlier runs of the same name (`tshed stats NAME --json`: `median`, `p90`), a small trial run,
    or the input size. The timeout defaults to twice this; pass `-t` only with a reason.
 3. **Progress markers in the script**: report a checkpoint after each unit of work of the main loop,
-   as `DONE/TOTAL message` (or `PCT% message`). With `-x`, a job that goes more than twice the expected
-   time for the progress its last checkpoint made (at least 10 s) without a new one is killed as
-   `stalled`: reporting every item, every Nth item or every few percent all work.
+   as `DONE/TOTAL message` (or `PCT% message`): it gives the ETA. With `-x`, a job that goes a quarter
+   of `-x` (at least 20 min) without a checkpoint or any output is killed as `stalled`.
    ```sh
    n=${#files[@]}; i=0
    for f in "${files[@]}"; do
@@ -34,8 +33,14 @@ those are interactive.
        if p := os.environ.get("TINYSHED_PROGRESS"):
            with open(p, "w") as f: f.write(f"{done}/{total} {msg}\n")
    ```
-   Never checkpoint from a background `while sleep` loop: that keeps a hung job alive. For one opaque
-   command you cannot instrument, use `--stall DUR --stall-on-log` (its output counts) if it prints regularly.
+   Throughput: add a cumulative counter, and tshed shows its rate (last 60 s of running time) and average,
+   with paused time left out (`ls` Rate column; `ls --json`: `cnt`, `cnt_unit`, `rate`, `rate_avg` per second):
+   ```sh
+   tshed progress "$i/$n" --count "$tokens" --unit tok     # or --unit flop / sample; --count alone is fine
+   printf '%s tok\n' "$tokens" > "$TINYSHED_COUNT"        # without python
+   ```
+   Never checkpoint (or print) from a background `while sleep` loop: that keeps a hung job alive. Output to
+   stdout/stderr counts as a checkpoint too, so a command that prints as it goes needs no instrumenting.
 
 ## Template
 
@@ -74,7 +79,7 @@ unfinished job of that name wins).
 ## Commands
 
 ```sh
-tshed hosts [--json]          # up/down, load, CPU%, idle cores, memory, job RAM used/reserved, GPUs, freq
+tshed hosts [--json]          # up/down, load, CPU%, idle cores, memory, job RAM used/reserved, GPUs (NVIDIA or Apple Silicon: -g works on Macs), freq
 tshed submit -n NAME -x SECONDS [flags] -- CMD
 tshed wait ID... [-t 2h]      # blocks; prints "ID STATE [pulled …]"; exit 0 all done, 1 any failed, 2 timeout
 tshed show ID                 # state, limits, rc, times, progress + ETA, code/push/pull status, last 2 kB of output
@@ -89,17 +94,22 @@ tshed fetch ID [SRC...] [--to DIR]
 tshed checkout ID [DIR] | --diff [--stat]
 tshed pause ID... / tshed resume ID...   # SIGSTOP + release cores / continue once cores are free
 tshed stall ID... --off / --on            # disable/restore stall-kill, even on a running job
-tshed cancel ID...            tshed prio ID N
+tshed cancel [-f] ID...        # -f: declare it cancelled now, without its (down) host; it still hears it when back
+tshed prio ID N
 tshed edit ID [-p N] [-H HOST|any] [--force]   # waiting jobs only: re-prioritise, move, start now
+tshed claim ID [-c N] [-m MEM] [-g G] [--vram V]  # more/fewer cores, RAM, GPU share, VRAM; running jobs too; auto-fit off
 tshed rebalance [HOST] [CANDIDATE...] [-n] [--json]   # move queued jobs off HOST to candidates to reduce completion time
 tshed reallocate [HOST...] [--queued] [--down-after DUR] [-n] [--json]   # move waiting jobs off down hosts to live hosts
-tshed config [--host HOST]    # show config.json (cores, name, home, gpus, mem, slack; server defaults: auto_reallocate=true, down_after=600, reallocate_queued=true)
+tshed config [--host HOST]    # show config.json (cores, name, home, gpus, mem, slack, smt=spread|pair; server defaults: auto_reallocate=true, down_after=600, reallocate_queued=true)
+                              # smt=pair: jobs get both threads of a core first, in one L3 group (0-7,16-23 on the 9955HX); dashboard key L toggles it and re-pins running jobs live
 tshed score                   # hosts' CPU/GPU scores: the order host-less jobs try them in
 ```
 
 `ls --json` fields: `id name host state prio attempt rc cmd created started ended timeout expect
 stall cpus mem_mb gpus vram_mb adjust cores gpu mem_claim peak_mb paused_s stage owner parents why`;
-running jobs add `cpu_pct` (% of their `-c` cores) and `rss_mb`; `progress` (last checkpoint),
+running jobs add `cpu_pct` (% of their `-c` cores), `gpu_pct` (GPU jobs: utilization in % of their GPU share; 80 = 20%
+busy on `-g 0.25`, over 100 = using more than claimed; on Apple Silicon hosts every job, without `-g` in % of the
+whole GPU) and `rss_mb`; `progress` (last checkpoint),
 `beat`, `done` (0-1), `eta` (seconds left); `ran` (run time of this attempt, pauses excluded) or
 `wait` (time waiting so far).
 
@@ -107,7 +117,7 @@ running jobs add `cpu_pct` (% of their `-c` cores) and `rss_mb`; `progress` (las
 
 | flag | meaning |
 |---|---|
-| `-n NAME` | **required**: 1-16 characters, no spaces |
+| `-n NAME` | **required**: 1-18 characters, no spaces |
 | `-x 5400` | **required**: expected runtime (seconds, or `s m h d`); `-t` defaults to 2 × this |
 | `-H HOST` | pin to a host. Without it the server places the job on the best-scoring live host with room for it (`tshed score`: GPU score for `-g` jobs, CPU score otherwise), else the next, at the next sync (`wait`, `ls`, …); pin when the job needs a specific data location or machine |
 | `-p N` | priority, higher first (default 0) |
@@ -116,8 +126,7 @@ running jobs add `cpu_pct` (% of their `-c` cores) and `rss_mb`; `progress` (las
 | `-g N` · `--vram 6G` | GPUs to claim: a share of one (`0.25`, others may share the GPU) or a whole number (`1`, `2`); `--vram` per GPU (default: the same share of its memory). The job gets `CUDA_VISIBLE_DEVICES`. A queued job at the front that waits for GPUs keeps every job behind it off the GPUs |
 | `--no-adjust` | keep claims as submitted. By default, after 2 min the host shrinks cores, RAM, GPU share and VRAM claims to peak use / 0.8 (memory claims grow back with use, up to the submitted amount; `-m` stays the kill limit) |
 | `-t 12h` | runtime limit per attempt → state `timeout` |
-| `--stall DUR` | killed as `stalled` after DUR without a checkpoint, counted from start; `0` = off (default with `-x`: 2 × the expected time for the last checkpoint's progress, ≥ 10 s, plus any time banked by running ahead of pace; none once the job reports 100%) |
-| `--stall-on-log` | log output also counts as a checkpoint (needs `--stall`) |
+| `--stall DUR` | killed as `stalled` after DUR without a checkpoint or any output, counted from start; `0` = off. Default with `-x`: a quarter of it, at least 20 min; without `-x`: none |
 | `--after ID[,ID…]` | `held` until all these jobs ended `done`; a parent that fails for good or is cancelled cancels it (and its own dependents). Parents on other hosts are fine; their files are not shared |
 | `-r N` | retries with doubling backoff; `--retry-on error,lost` (default) may add `timeout,oom,stalled` |
 | `--git [PATH]` | run on a snapshot of the repo at PATH (default `.`), see Code and results |
@@ -132,13 +141,13 @@ CMD runs on the host as `bash -c` with a non-login environment: paths are the **
 `--git`, relative paths inside the repo work); use `bash -lc '…'` when conda/modules are needed.
 Quote CMD as one argument if it contains shell syntax: `-- 'make 2>&1 | tail'`. Inside the job,
 `tshed` on PATH is the host's own copy (for `tshed progress`), and `TINYSHED_JOB`, `TINYSHED_ATTEMPT`,
-`TINYSHED_CORES`, `TINYSHED_PROGRESS` are set.
+`TINYSHED_CORES`, `TINYSHED_PROGRESS`, `TINYSHED_COUNT` are set.
 
 ## States
 
 `held` (`--after`: parents not all done) → `pending` (not on a host yet: unplaced, or being staged) → `queued` → `running` (⇄ `paused`) → `done` |
-`error` | `timeout` | `oom` | `stalled` | `lost` | `cancelled`. `stalled` = no checkpoint within the stall
-limit; `lost` = the watchdog died (e.g. host reboot). A host at capacity runs strictly by priority, so a
+`error` | `timeout` | `oom` | `stalled` | `lost` | `cancelled`. `stalled` = no checkpoint or output within the
+stall limit; `lost` = the watchdog died (e.g. host reboot). A host at capacity runs strictly by priority, so a
 queued job may wait behind a larger one. In `ls`, a waiting job's Time is in brackets: `(5m 00s)`.
 
 ## When a job fails or looks stuck

@@ -6,7 +6,7 @@
 Every test runs in its own temporary TINYSHED_HOME; process launches (`detach`) are stubbed out.
 End-to-end behaviour (agents, watchdogs, ssh) is still exercised with fake hosts, see AGENTS.md.
 """
-import contextlib, importlib.util, io, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, unittest
+import contextlib, importlib.util, io, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 from typing import Any, cast
 
@@ -25,7 +25,8 @@ class Base(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="tshed-test-")
         self.home = self._tmp.name
         self._saved = {k: getattr(t, k) for k in ("HOME", "detach", "fire", "agent_alive", "disk_free", "sync_all", "tx", "connect",
-                                                  "cpu_topology", "ioreg_battery", "vm_stat")}
+                                                  "cpu_topology", "ioreg_battery", "vm_stat", "ioreg_gpu", "nvidia_smi",
+                                                  "ioreg_gpu_clients", "pid_sids")}
         self._dbs = []
         t.connect = lambda *a, _c=t.connect: self._dbs.append(_c(*a)) or self._dbs[-1]  # closed in tearDown
         t.HOME = self.home
@@ -37,6 +38,11 @@ class Base(unittest.TestCase):
         t.cpu_topology = lambda cfg: {}  # hermetic: not the test machine's own CPU layout
         t.ioreg_battery = lambda: ""  # nor its battery
         t.vm_stat = lambda: ""  # nor its memory
+        t.ioreg_gpu = lambda: ""  # nor its GPU (an Apple Silicon test machine has one)
+        t.nvidia_smi = lambda *a: ""
+        t.ioreg_gpu_clients = lambda: ""
+        t._agx[0] = None
+        t._gpu_inv[:] = [0.0, {}, {}]
         self.cfg({"name": "h1", "cores": "0-1"})
 
     def tearDown(self):
@@ -87,6 +93,43 @@ class TestParsers(unittest.TestCase):
             with self.subTest(s=s):
                 self.assertEqual(t.parse_progress(s), want)
 
+    def test_parse_count(self):
+        cases = {"1200 tok": (1200, "tok"), "1.5e9 flop": (1.5e9, "flop"), "42": (42, None), " 7  sample ": (7, "sample"),
+                 "tok 12": None, "": None, None: None, "nan tok": None, "inf": None}
+        for s, want in cases.items():
+            with self.subTest(s=s):
+                self.assertEqual(t.parse_count(s), want)
+
+    def test_fmt_si4(self):
+        for v, want in ((0, "0"), (0.004, "0"), (0.25, ".25"), (0.999, "1.0"), (5, "5.0"), (9.96, "10"), (950, "950"),
+                        (999.6, "1.0k"), (9500, "9.5k"), (12400, "12k"), (120000, "120k"), (999600, "1.0M"), (2.5e9, "2.5G"), (3e18, "999P")):
+            with self.subTest(v=v):
+                self.assertEqual(t.fmt_si4(v), want)
+                self.assertLessEqual(len(t.fmt_si4(v)), 4)
+
+    def test_fmt_si_and_rate(self):
+        for v, want in ((0, "0"), (5, "5.00"), (950, "950"), (999.6, "1.00k"), (12400, "12.4k"), (1e6, "1.00M"),
+                        (3.21e12, "3.21T"), (0.25, "0.25")):
+            with self.subTest(v=v):
+                self.assertEqual(t.fmt_si(v), want)
+        self.assertEqual(t.fmt_rate(12400, "tok"), "12.4k tok/s")
+        self.assertEqual(t.fmt_rate(2e9), "2.00G/s")
+
+    def test_rate_window_average_and_restart(self):
+        r = t.Rate(window=60)
+        self.assertEqual((r.now, r.avg), (None, None))
+        r.add(0, 0)
+        self.assertEqual((r.now, r.avg), (None, None))  # one sample: no rate yet
+        for s in range(10, 121, 10):  # 10/s for two minutes
+            r.add(s, 10 * s)
+        r.add(130, 1300 + 1000)  # then a burst: 100/s for the last 10 s
+        self.assertAlmostEqual(r.now, (2300 - 700) / 60)  # measured over the last minute only
+        self.assertAlmostEqual(r.avg, 2300 / 130)  # from the first count
+        r.add(140, 50)  # the counter went down: it starts over
+        self.assertEqual((r.now, r.avg), (None, None))
+        r.add(150, 150)
+        self.assertEqual((r.now, r.avg), (10, 10))
+
     def test_parse_cores(self):
         self.assertEqual(t.parse_cores("0-3"), [0, 1, 2, 3])
         self.assertEqual(t.parse_cores("0,2,4-5"), [0, 2, 4, 5])
@@ -94,6 +137,10 @@ class TestParsers(unittest.TestCase):
 
     def test_check_cfg(self):
         self.assertEqual(t.check_cfg({"cores": "0-1"}), {"cores": "0-1"})
+        for mode in ("spread", "pair"):
+            self.assertEqual(t.check_cfg({"smt": mode})["smt"], mode)
+        with self.assertRaisesRegex(t.Fail, "bad config smt"):
+            t.check_cfg({"smt": "paired"})
         for bad in ([], {"cores": "a-b"}, {"cores": 3}):
             with self.subTest(cfg=bad), self.assertRaises(t.Fail):
                 t.check_cfg(bad)
@@ -105,27 +152,12 @@ class TestParsers(unittest.TestCase):
                 t.job_name(bad)
 
     def test_stall_limit(self):
-        self.assertEqual(t.stall_limit(dict(stall=0, expect=100), 0.5), 0)  # explicit off
-        self.assertEqual(t.stall_limit(dict(stall=60, expect=100), 0.5), 60)  # explicit wins
-        self.assertEqual(t.stall_limit(dict(stall=None, expect=1000), 0.1), 200)  # 2x the expected time per step
-        self.assertEqual(t.stall_limit(dict(stall=None, expect=10, ), 0.01), t.STALL_FLOOR)
-        self.assertEqual(t.stall_limit(dict(stall=None, expect=0), 0.5), 0)
-        self.assertEqual(t.stall_limit(dict(stall=None, expect=100), None), 0)
-        self.assertEqual(t.stall_limit(dict(stall=60, expect=100, stall_off=1), 0.5), 0)  # live toggle wins
-        self.assertEqual(t.stall_limit(dict(stall=None, expect=1000), 0.1, 300), 500)  # time banked ahead of pace
-        self.assertEqual(t.stall_limit(dict(stall=None, expect=1000), 0.1, -300), 200)  # behind pace: no less than the stride
-        self.assertEqual(t.stall_limit(dict(stall=60, expect=1000), 0.1, 300), 60)  # explicit --stall ignores slack
-
-    def test_next_stride(self):
-        # the live case: 30/75 items 1317 s into a 4500 s job, then a slow item. Was killed after 2 x 60 s.
-        last_f, step, slack = t.next_stride(29 / 75, 1 / 75, 0, 30 / 75, 1317, 4500)
-        self.assertAlmostEqual(step, 1 / 75)
-        self.assertAlmostEqual(slack, 1800 - 1317)
-        self.assertAlmostEqual(t.stall_limit(dict(stall=None, expect=4500), step, slack), 120 + 483)
-        self.assertEqual(t.next_stride(0.4, 0.1, 5, 0.4, 99, 100), (0.4, 0.1, 5))  # same DONE: keep the stride
-        self.assertEqual(t.next_stride(0.99, 0.01, 0, 1.0, 99, 100), (1.0, None, 0.0))  # 100%: finishing up, no limit
-        self.assertEqual(t.next_stride(1.0, None, 0, 0.02, 99, 100), (0.02, None, 0.0))  # DONE went back: new phase
-        self.assertAlmostEqual(t.next_stride(0.02, None, 0, 0.04, 99, 100)[1], 0.02)  # judged by the new phase's stride
+        self.assertEqual(t.stall_limit(dict(stall=0, expect=100)), 0)  # explicit off
+        self.assertEqual(t.stall_limit(dict(stall=60, expect=100)), 60)  # explicit wins
+        self.assertEqual(t.stall_limit(dict(stall=None, expect=16 * 3600)), 4 * 3600)  # a quarter of --expect
+        self.assertEqual(t.stall_limit(dict(stall=None, expect=600)), 1200)  # at least 20 min
+        self.assertEqual(t.stall_limit(dict(stall=None, expect=0)), 0)  # neither: no limit
+        self.assertEqual(t.stall_limit(dict(stall=60, expect=100, stall_off=1)), 0)  # live toggle wins
 
     def test_stall_parser(self):
         p, _, _ = t.build_parser()
@@ -187,11 +219,156 @@ class TestHostDb(Base):
         db = t.hdb()
         cols = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
         self.assertTrue({"force", "name", "expect", "stall", "stall_off", "progress", "pause", "work", "owner", "origin",
-                         "gpus", "vram_mb", "adjust", "gpu", "mem_claim"} <= cols)
+                         "gpus", "vram_mb", "adjust", "gpu", "mem_claim", "cnt", "cnt_unit", "rate", "rate_avg"} <= cols)
         self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='old1'").fetchone()[0], "queued")
 
 
+# ioreg -r -d 1 -c IOAccelerator on an M4 Pro (2026-11-27), trimmed
+IOREG_M4 = """+-o AGXAcceleratorG16X  <class AGXAcceleratorG16X, id 0x1000005d5, registered, matched, active, busy 0 (0 ms), retain 47>
+    {
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=9365880832,"Tiler Utilization %"=5,"Renderer Utilization %"=12,"Device Utilization %"=37,"In use system memory"=1792163840}
+      "model" = "Apple M4 Pro"
+      "gpu-core-count" = 20
+      "IOClass" = "AGXAcceleratorG16X"
+    }
+"""
+
+
+class TestAppleGpu(Base):
+    def test_parse(self):
+        g = t.parse_apple_gpu(IOREG_M4, 24576)
+        self.assertEqual(g, dict(index=0, name="Apple M4 Pro (20-core GPU)", util=20, mem_used=1709, mem_total=18432, power=None))
+        self.assertIsNone(t.parse_apple_gpu("", 24576))  # no AGX (Linux, an Intel Mac)
+        self.assertEqual(t.gpu_cell([g]), "20% 1.7/18G :0")
+        # Device − Renderer − Tiler, never below 0
+        self.assertEqual(t.apple_util('"Device Utilization %" = 88,"Renderer Utilization %"=0,"Tiler Utilization %"=0'), 88)
+        self.assertEqual(t.apple_util('"Device Utilization %"=50,"Renderer Utilization %"=45,"Tiler Utilization %"=12'), 0)
+
+    def test_per_process_gpu_time(self):
+        """Each client diffed on its own, summed per pid, over the time between samples (the user's awk recipe)."""
+        def clients(ws, py, py2=None):
+            c = ('+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000a1, registered>\n  {\n    "AppUsage" = ()\n'
+                 '    "IOUserClientCreator" = "pid 400, runningboardd"\n  }\n'
+                 '+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000b2, registered>\n  {\n'
+                 '    "AppUsage" = ({"API"="Metal","lastSubmittedTime"=1,"accumulatedGPUTime"=%d},{"API"="Metal","accumulatedGPUTime"=10})\n'
+                 '    "IOUserClientCreator" = "pid 396, WindowServer"\n  }\n'
+                 '+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000c3, registered>\n  {\n'
+                 '    "IOUserClientCreator" = "pid 7378, python3.14"\n    | "accumulatedGPUTime" = %d\n  }\n' % (ws, py))
+            if py2 is not None:  # a second Metal device the same process opened since
+                c += ('+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000d4, registered>\n  {\n'
+                      '    "AppUsage" = ({"API"="Metal","accumulatedGPUTime"=%d})\n    "IOUserClientCreator" = "pid 7378, python3.14"\n  }\n' % py2)
+            return c
+        self.assertEqual(t.parse_agx_clients(clients(1000, 5000)),
+                         {"0x1000a1": (400, 0), "0x1000b2": (396, 1010), "0x1000c3": (7378, 5000)})
+        t.ioreg_gpu = lambda: IOREG_M4  # 20% busy, 1709 MB in use
+        t.pid_sids = lambda pids: {396: 396, 7378: 7000}
+        clock = [100.0]
+        t.time = mock.Mock(wraps=time, monotonic=lambda: clock[0])
+        self.addCleanup(setattr, t, "time", time)
+        t.ioreg_gpu_clients = lambda: clients(1000, 5000)
+        self.assertEqual(t.apple_gpu_procs(), ({0: [20, 1709]}, []))  # first sample: nothing to diff yet
+        clock[0] += 5  # 5 s later: WindowServer used 0.5 s of GPU, python 2 s on one device and 1 s on a new one
+        t.ioreg_gpu_clients = lambda: clients(1000 + 5e8, 5000 + 2e9, 1e9)
+        gpus, procs = t.apple_gpu_procs()
+        self.assertEqual({p[0]: (p[1], p[3], p[4]) for p in procs}, {400: (None, 0, 0.0), 396: (396, 244, 10.0), 7378: (7000, 1465, 60.0)})
+
+    def test_every_job_gets_gpu_pct_on_apple(self):
+        """Default on: on an Apple host a job without -g gets its processes' share of the GPU, in % of the whole GPU."""
+        t.ioreg_gpu = lambda: IOREG_M4
+        t.rpc(dict(submit=[job("plain"), job("claimed", gpus=0.5)]))
+        db = t.hdb()
+        db.execute("UPDATE jobs SET state='running', pid=7000, cores='0' WHERE id='plain'")
+        db.execute("UPDATE jobs SET state='running', pid=8000, cores='1', gpu=? WHERE id='claimed'", (json.dumps([[0, 0.5, 2000]]),))
+        sample = (time.time(), {0: [20, 1709]}, [[7378, 7000, 0, 1282, 15.0], [8001, 8000, 0, 0, 4.0], [396, 396, 0, 427, 1.0]])
+        t.report_gpus(db, dict(gpu=sample, gpu_rep_at=time.time()))
+        jobs = t.rpc(dict(status=True))["status"]["jobs"]
+        self.assertEqual((jobs["plain"][2], jobs["claimed"][2]), (15.0, 8.0))  # 4% of the GPU on a 0.5 share = 8%
+
+
+    def test_inventory_status_and_sample(self):
+        t.ioreg_gpu = lambda: IOREG_M4
+        ram = t.host_mem_mb({})
+        self.assertEqual(t.gpu_inventory({}), {0: int(ram * t.APPLE_GPU_MEM)})
+        self.assertEqual(t.gpu_inventory({"gpus": ""}), {})  # config can still withhold it
+        t._agx[0] = None
+        t.ioreg_gpu_clients = lambda: ""
+        self.assertEqual(t.gpu_procs(), ({0: [20, 1709]}, []))
+        st = t.rpc(dict(status=True))["status"]
+        self.assertEqual(([g["name"] for g in st["gpus"]], st["gpu_claimable"]), (["Apple M4 Pro (20-core GPU)"], [0]))
+
+    def test_job_gpu_pct_reaches_status(self):
+        """Without per-process readings (the first sample): the one job holding the GPU gets the GPU's utilization, over its share."""
+        t.rpc(dict(submit=[job("g1", gpus=0.25)]))
+        db = t.hdb()
+        db.execute("UPDATE jobs SET state='running', pid=?, cores='0', gpu=? WHERE id='g1'", (os.getpid(), json.dumps([[0, 0.25, 2000]])))
+        st = dict(gpu=(time.time(), {0: [20, 3000]}, []), gpu_rep_at=time.time())  # a fresh sample, no new one due
+        t.report_gpus(db, st)
+        self.assertEqual(t.rpc(dict(status=True))["status"]["jobs"]["g1"][2], 80.0)
+        db.execute("UPDATE jobs SET state='done', pid=NULL WHERE id='g1'")
+        t.report_gpus(db, st)
+        self.assertEqual(t.meta(db, "jobgpu"), "{}")  # no GPU job left: nothing stale stays
+
+
 class TestRpc(Base):
+    def test_config_put_and_toggle_smt(self):
+        """config_put sets some keys and keeps the rest; toggle_smt flips spread <-> pair over that rpc."""
+        out = t.rpc(dict(config_put=dict(smt="pair")))
+        self.assertEqual((out["config"]["smt"], out["config"]["cores"], out["config"]["name"]), ("pair", "0-1", "h1"))
+        self.assertTrue(t.smt_pair(t.load_cfg()))
+        self.assertIn("bad config smt", t.rpc(dict(config_put=dict(smt="both")))["config_error"])
+        self.assertEqual(t.load_cfg()["smt"], "pair")  # a refused put leaves the file alone
+        calls = []
+        with mock.patch.object(t, "remote", lambda dest, args, inp: calls.append(json.loads(inp)) or json.dumps(t.rpc(json.loads(inp)))):
+            self.assertEqual(t.toggle_smt("h1")[0], "spread")
+            self.assertEqual(t.toggle_smt("h1")[0], "pair")
+        self.assertEqual(calls[1], dict(config_put=dict(smt="spread")))
+        self.assertTrue(t.rpc(dict(status=True))["status"]["topology"] is None)  # tests stub topology to flat
+
+    def test_switching_smt_re_places_running_jobs(self):
+        """L / a config change: running jobs keep their CPU count and move to the new placement, with an adjust event."""
+        t.cpu_topology = lambda cfg: LLAMA2
+        self.cfg({"name": "h1", "cores": "0-29"})
+        t.rpc(dict(submit=[job("big", cpus=16), job("small", cpus=4)]))
+        db = t.hdb()
+        t.schedule(db, t.load_cfg(), [])
+        db.execute("UPDATE jobs SET pid=4242 WHERE state='running'")
+        cores = lambda jid: db.execute("SELECT cores FROM jobs WHERE id=?", (jid,)).fetchone()[0]
+        self.assertEqual(t.cpu_list(t.parse_cores(cores("big"))), "0-15")
+        self.assertEqual(t.relayout(db, t.load_cfg()), {})  # nothing changed: nothing moves
+        self.cfg({"name": "h1", "cores": "0-29", "smt": "pair"})
+        moved = t.relayout(db, t.load_cfg())
+        self.assertEqual(moved["big"], "0-7,16-23")
+        small = t.parse_cores(cores("small"))
+        self.assertEqual((len(small), len({LLAMA2[c][0] for c in small}), {LLAMA2[c][1] for c in small}), (4, 2, {8}))
+        ev = [e for e in self.fired if e["kind"] == "adjust" and e["job"] == "big"][-1]["data"]
+        self.assertEqual((ev["why"], ev["after"]["cores"]), ("smt pair", "0,1,2,3,4,5,6,7,16,17,18,19,20,21,22,23"))
+        self.cfg({"name": "h1", "cores": "0-29", "smt": "spread"})
+        t.relayout(db, t.load_cfg())
+        self.assertEqual(len({LLAMA2[c][0] for c in t.parse_cores(cores("big"))}), 16)  # back to 16 physical cores
+
+    def test_apply_smt_remembers_the_mode_it_applied(self):
+        """A switch made while no agent was running (or before an upgrade) is applied by the next agent."""
+        t.cpu_topology = lambda cfg: LLAMA2
+        self.cfg({"name": "h1", "cores": "0-29", "smt": "pair"})  # switched; this agent has never applied a mode
+        t.rpc(dict(submit=[job("big", cpus=16)]))
+        db = t.hdb()
+        db.execute("INSERT INTO jobs(id, cmd, state, cpus, cores, pid, prio, created, cancel, gpus) "
+                   "VALUES('old', 'x', 'running', 16, '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15', 4242, 0, 0, 0, 0)")
+        self.assertEqual(t.apply_smt(db, t.load_cfg()), {"old": "0-7,16-23"})
+        self.assertEqual(t.meta(db, "smt"), "pair")
+        self.assertEqual(t.apply_smt(db, t.load_cfg()), {})  # applied once, not every tick
+        self.cfg({"name": "h1", "cores": "0-29"})
+        self.assertEqual(len(t.apply_smt(db, t.load_cfg())), 1)
+        self.assertEqual(t.meta(db, "smt"), "spread")
+
+    def test_pair_host_places_both_threads_of_a_core(self):
+        t.cpu_topology = lambda cfg: LLAMA2
+        self.cfg({"name": "h1", "cores": "0-29", "smt": "pair"})
+        t.rpc(dict(submit=[job("p16", cpus=16)]))
+        db = t.hdb()
+        t.schedule(db, t.load_cfg(), [])
+        self.assertEqual(db.execute("SELECT cores FROM jobs WHERE id='p16'").fetchone()[0], "0,1,2,3,4,5,6,7,16,17,18,19,20,21,22,23")
+
     def test_submit_is_idempotent(self):
         req = dict(submit=[job("j1")])
         t.rpc(req)
@@ -258,26 +435,180 @@ class TestRpc(Base):
         self.assertIn(["agent"], self.launched)
 
 
+class TestUserClaims(Base):
+    """`tshed claim`: claims set by hand, on waiting and running jobs; auto-fit turns off."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg({"name": "h1", "cores": "0-7", "mem": "16G"})
+        self.repinned = []
+        for p in (mock.patch.object(t, "repin", lambda sid, cores: self.repinned.append(cores)),
+                  mock.patch.object(t, "gpu_inventory", lambda cfg: {0: 24000, 1: 24000})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.db = t.hdb()
+
+    def running(self, jid, cores, mem=0, gpu=None, **kw):
+        t.rpc(dict(submit=[job(jid, cpus=len(t.parse_cores(cores)), mem_mb=mem, **kw)]))
+        self.db.execute("UPDATE jobs SET state='running', pid=4242, cores=?, mem_claim=?, gpu=? WHERE id=?",
+                        (cores, mem or None, json.dumps(gpu) if gpu else None, jid))
+
+    def row(self, jid):
+        return self.db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+
+    def claim(self, jid, **want):
+        return t.rpc(dict(claims={jid: want}))["claimed"][jid]
+
+    def test_waiting_job_takes_new_claims(self):
+        t.rpc(dict(submit=[job("q", cpus=1, mem_mb=1000)]))
+        self.assertEqual(self.claim("q", cpus=4, mem_mb=8000), "queued")
+        r = self.row("q")
+        self.assertEqual((r["cpus"], r["mem_mb"], r["adjust"]), (4, 8000, 0))
+
+    def test_running_job_grows_and_shrinks_cores(self):
+        self.running("r", "0,1")
+        self.running("other", "2,3")
+        self.assertEqual(self.claim("r", cpus=4), "running")
+        cores = t.parse_cores(self.row("r")["cores"])
+        self.assertEqual(len(cores), 4)
+        self.assertFalse({2, 3} & set(cores))  # only free cores are added
+        self.assertEqual(self.repinned[-1], self.row("r")["cores"])
+        self.assertEqual(self.row("r")["adjust"], 0)
+        self.claim("r", cpus=1)
+        self.assertEqual(len(t.parse_cores(self.row("r")["cores"])), 1)
+        self.assertIn("adjust", self.kinds())
+
+    def test_running_job_refused_beyond_free_cores(self):
+        self.running("r", "0-5")
+        got = self.claim("r", cpus=10)
+        self.assertTrue(got.startswith("error: 4 more cores wanted, 2 free"), got)
+        self.assertEqual(self.row("r")["cores"], "0-5")  # unchanged
+
+    def test_running_job_ram_within_free(self):
+        self.running("r", "0", mem=2048)
+        self.running("big", "1", mem=12 * 1024)
+        self.assertEqual(self.claim("r", mem_mb=4096), "running")
+        self.assertEqual((self.row("r")["mem_mb"], self.row("r")["mem_claim"]), (4096, 4096))
+        got = self.claim("r", mem_mb=8192)  # 16G - 12G held by big = 4G
+        self.assertTrue(got.startswith("error: 8G RAM wanted, 4G free"), got)
+
+    def test_running_job_gpu_share_and_vram(self):
+        self.running("g", "0", gpus=0.25, gpu=[[0, 0.25, 6000]])
+        self.running("h", "1", gpus=0.5, gpu=[[0, 0.5, 12000]])
+        self.assertEqual(self.claim("g", gpus=0.5, vram_mb=10000), "running")
+        self.assertEqual(json.loads(self.row("g")["gpu"]), [[0, 0.5, 10000]])
+        self.assertTrue(self.claim("g", gpus=0.75).startswith("error: GPU 0: 0.50 of it"))
+        self.assertTrue(self.claim("g", gpus=2).startswith("error: a started job keeps its 1 GPU"))
+
+    def test_finished_job_refused(self):
+        t.rpc(dict(submit=[job("d")]))
+        self.db.execute("UPDATE jobs SET state='done' WHERE id='d'")
+        self.assertTrue(self.claim("d", cpus=2).startswith("error: d is done"))
+
+    def test_parse_and_format_claims(self):
+        want = t.parse_claims("-c 4 -m 8G -g 0.5 --vram 12G")
+        self.assertEqual(want, dict(cpus=4, mem_mb=8192, gpus=0.5, vram_mb=12288))
+        self.assertEqual(t.parse_claims(t.claims_text(want)), want)
+        for bad in ("-c", "-x 3", "-c 0", "-g 1.5"):
+            with self.subTest(text=bad), self.assertRaises(t.Fail):
+                t.parse_claims(bad)
+
+    def test_current_claims_of_a_running_job(self):
+        j = dict(cores="0-3", cpus=2, mem_mb=4096, gpus=0.25, vram_mb=0, gpu=json.dumps([[1, 0.25, 6000]]))
+        self.assertEqual(t.current_claims(j), dict(cpus=4, mem_mb=4096, gpus=0.25, vram_mb=6000))
+
+    def test_watchdog_reads_raised_memory_limit(self):
+        os.makedirs(os.path.join(self.home, "run"), exist_ok=True)
+        hog = "%s -c 'b = bytearray(60 << 20); import time; time.sleep(3)'" % sys.executable  # 60 MB held
+        t.rpc(dict(submit=[dict(job("m", mem_mb=20), cmd=hog)]))  # over its 20 MB limit until that is lifted
+        def lift():  # as `tshed claim -m 0` would, from another process
+            with contextlib.closing(sqlite3.connect(t.P("host.db"), isolation_level=None)) as db:
+                db.execute("UPDATE jobs SET mem_mb=0 WHERE id='m'")
+        raise_it = __import__("threading").Timer(0.5, lift)
+        raise_it.start()
+        self.addCleanup(raise_it.cancel)
+        t.run_job("m")
+        self.assertEqual(self.row("m")["state"], "done")
+
+
+class TestProgressCmd(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tshed-test-")
+        self.prog, self.cnt = (os.path.join(self._tmp.name, n) for n in ("j.progress", "j.count"))
+        self.addCleanup(self._tmp.cleanup)
+
+    def read(self, p):
+        with open(p) as f:
+            return f.read()
+
+    def test_writes_checkpoint_and_count(self):
+        with mock.patch.dict(os.environ, TINYSHED_PROGRESS=self.prog, TINYSHED_COUNT=self.cnt):
+            t.progress_cmd(["3/10", "epoch"], 1.5e9, "tok")
+            self.assertEqual((self.read(self.prog), self.read(self.cnt)), ("3/10 epoch\n", "1500000000 tok\n"))
+            t.progress_cmd([], 2e9)  # --count alone leaves the checkpoint as it was
+            self.assertEqual((self.read(self.prog), self.read(self.cnt)), ("3/10 epoch\n", "2000000000\n"))
+            t.progress_cmd([])  # a bare call is still a heartbeat
+            self.assertEqual(self.read(self.prog), "\n")
+        self.assertEqual(t.parse_count(self.read(self.cnt)), (2e9, None))
+
+    def test_outside_a_job_does_nothing_but_still_checks(self):
+        with mock.patch.dict(os.environ, clear=True):
+            self.assertEqual(t.progress_cmd(["x"], 5, "tok"), 0)
+            for args in ((["x"], None, "tok"), (["x"], 5, "two words"), (["x"], float("inf"), None)):
+                with self.subTest(args=args), self.assertRaises(t.Fail):
+                    t.progress_cmd(*args)
+        self.assertFalse(os.path.exists(self.cnt))
+
+
 class TestStallHeartbeat(Base):
     def setUp(self):
         super().setUp()
         os.makedirs(os.path.join(self.home, "run"), exist_ok=True)  # the agent makes it; without it no checkpoint lands
 
-    def test_watchdog_derived_stall_survives_checkpoints(self):
-        """--expect without --stall: the watchdog derives the limit from each checkpoint's step (was KeyError 'expect')."""
+    def test_watchdog_default_stall_survives_checkpoints(self):
+        """--expect without --stall: the watchdog applies the default limit (was KeyError 'expect')."""
         cmd = 'printf "1/3 a\\n" > "$TINYSHED_PROGRESS"; sleep 1.5; printf "2/3 b\\n" > "$TINYSHED_PROGRESS"; sleep 1.5'
         t.rpc(dict(submit=[dict(job("w1"), cmd=cmd, expect=3600, stall=None)]))
         t.run_job("w1")
         self.assertEqual(t.hdb().execute("SELECT state FROM jobs WHERE id='w1'").fetchone()[0], "done")
 
-    def test_watchdog_no_derived_stall_after_100_percent(self):
-        """A job at TOTAL/TOTAL is finishing up (saving, evaluating): the per-step limit no longer applies."""
-        floor, t.STALL_FLOOR = t.STALL_FLOOR, 1
-        self.addCleanup(setattr, t, "STALL_FLOOR", floor)
-        cmd = 'printf "1/1 all\\n" > "$TINYSHED_PROGRESS" && sleep 4'  # was killed: stall limit 2 x 0.5 s x 1 = 1 s
-        t.rpc(dict(submit=[dict(job("w1"), cmd=cmd, expect=0.5, stall=None)]))
-        t.run_job("w1")
-        self.assertEqual(t.hdb().execute("SELECT state FROM jobs WHERE id='w1'").fetchone()[0], "done")
+    def test_watchdog_output_counts_as_checkpoint(self):
+        """A job that prints is not stalled, with no progress file and a limit shorter than the run."""
+        t.rpc(dict(submit=[dict(job("w2"), cmd="for i in 1 2 3 4; do echo $i; sleep 0.6; done", stall=1.5)]))
+        t.run_job("w2")
+        self.assertEqual(t.hdb().execute("SELECT state FROM jobs WHERE id='w2'").fetchone()[0], "done")
+
+    def test_watchdog_records_count_and_rate(self):
+        """--count samples become the job's count, unit and average rate; a count write is a heartbeat too."""
+        cmd = 'for i in 0 1 2 3; do printf "%d tok\\n" $((i * 100)) > "$TINYSHED_COUNT"; sleep 1.1; done'
+        t.rpc(dict(submit=[dict(job("c1"), cmd=cmd, stall=2)]))
+        t.run_job("c1")
+        r = t.hdb().execute("SELECT state, cnt, cnt_unit, rate, rate_avg FROM jobs WHERE id='c1'").fetchone()
+        self.assertEqual((r["state"], r["cnt"], r["cnt_unit"]), ("done", 300, "tok"))
+        self.assertTrue(60 < r["rate_avg"] < 150, r["rate_avg"])  # 300 tok over ~3.3 s
+        self.assertTrue(60 < r["rate"] < 150, r["rate"])
+
+    def test_watchdog_rate_leaves_out_paused_time(self):
+        cmd = 'i=0; while [ $i -le 20 ]; do printf "%d\\n" $((i * 10)) > "$TINYSHED_COUNT"; i=$((i + 1)); sleep 0.25; done'
+        t.rpc(dict(submit=[dict(job("c2"), cmd=cmd)]))
+
+        def set_(sql):
+            with contextlib.closing(sqlite3.connect(t.P("host.db"), isolation_level=None)) as db:
+                db.execute(sql)
+        timers = [threading.Timer(1.5, set_, ("UPDATE jobs SET pause=1 WHERE id='c2'",)),  # as rpc pause would
+                  threading.Timer(5.5, set_, ("UPDATE jobs SET pause=0, state='running', cores='0' WHERE id='c2'",))]  # the agent
+        for x in timers:
+            x.start()
+            self.addCleanup(x.cancel)
+        t.run_job("c2")
+        r = t.hdb().execute("SELECT state, cnt, rate_avg, paused_s FROM jobs WHERE id='c2'").fetchone()
+        self.assertEqual((r["state"], r["cnt"]), ("done", 200))
+        self.assertTrue(25 < r["rate_avg"] < 55, r["rate_avg"])  # ~40/s running; ~20/s if the ~3 s pause counted
+
+    def test_watchdog_silent_job_stalls(self):
+        t.rpc(dict(submit=[dict(job("w3"), cmd="sleep 4", stall=1.5)]))
+        t.run_job("w3")
+        self.assertEqual(t.hdb().execute("SELECT state FROM jobs WHERE id='w3'").fetchone()[0], "stalled")
 
     def test_agent_refreshes_only_stall_off_jobs(self):
         db = t.hdb()
@@ -564,6 +895,14 @@ class TestServerJobs(ServerBase):
         t.cancel(self.db, jid)
         self.assertEqual(self.db.execute("SELECT state, cancel FROM jobs WHERE id=?", (jid,)).fetchone()[:], ("cancelled", 1))
         self.assertEqual(self.kinds(), ["cancelled"])
+
+    def test_force_cancel_of_running_job_is_final_on_the_server(self):
+        jid = self.add("x")
+        self.db.execute("UPDATE jobs SET state='running', sent=1 WHERE id=?", (jid,))
+        t.cancel(self.db, jid, force=True)
+        self.assertEqual(self.db.execute("SELECT state, cancel FROM jobs WHERE id=?", (jid,)).fetchone()[:], ("cancelled", 1))
+        self.assertEqual(self.kinds(), ["cancelled"])
+        self.assertTrue(self.fired[-1]["data"]["final"])
 
     def status(self, name, free, cores=None, queued=0, seen=None, err=None):
         self.db.execute("INSERT OR REPLACE INTO hosts(name, dest, seen, err, status) VALUES(?,?,?,?,?)",
@@ -895,6 +1234,11 @@ class TestHostRow(unittest.TestCase):
         """The text under column `name`: the header right-aligns, so take the header cell's span."""
         m = re.search(r"\s*" + re.escape(name), t.host_head())
         return text[m.start():m.end()].strip()
+
+    def test_smt_pair_note(self):
+        self.assertIn("SMT paired", row(status(topology=dict(l3=["0-7,16-23"], smt=True, pair=True))))
+        self.assertNotIn("SMT", row(status(topology=dict(l3=["0-7,16-23"], smt=True, pair=False))))
+        self.assertNotIn("SMT", row(status(topology=None)))
 
     def test_disk_cell(self):
         for dfree, want in (({"~": 412, "/tmp": 3.5}, "412~ 3.5t"), ({"~": 18}, "18~"), ({}, ""),
@@ -1272,6 +1616,57 @@ class TestJobRow(unittest.TestCase):
         self.assertIn("(asked 4)", meta)
         self.assertIn("RAM claim: 1.3G (asked 4.9G)", meta)
 
+    def test_name_column_precedes_id(self):
+        j = dict(state="running", cancel=0, cpus=1, prio=0, host="h1", id="abcd1234", t=60, attempt=1, retries=0,
+                 name="jobname", cmd="sleep 1", now=time.time())
+        head, text = t.JOB_HEAD, "".join(x for _, x in t.job_segs(j))
+        self.assertLess(head.index("Name"), head.index("ID"))
+        self.assertEqual(text.index("jobname"), head.index("Name"))
+        self.assertEqual(text.index("abcd1234"), head.index("ID"))
+        self.assertEqual(head.index("Command"), text.index("sleep 1"))
+
+    def test_rate_column(self):
+        base = dict(cancel=0, cpus=1, prio=0, host="h1", id="abcd1234", t=60, attempt=1, retries=0, name="n", cmd="c",
+                    now=time.time(), cnt=1e6, cnt_unit="tok", rate=12400.0, rate_avg=9000.0)
+        head = t.JOB_HEAD
+        end = re.search(r"\bRate\b", head).end()
+        for state, want in (("running", "12k"), ("done", "9.0k")):
+            with self.subTest(state=state):
+                text = "".join(x for _, x in t.job_segs(dict(base, state=state)))
+                self.assertEqual(text[:end].split("  ")[-1].strip(), want)
+                self.assertEqual(text.index("abcd1234"), head.index("ID"))
+        text = "".join(x for _, x in t.job_segs(dict(base, state="running", cnt=None, rate=None, rate_avg=None)))
+        self.assertEqual(text[:end].split()[-1], "-")
+        detail = "".join(x for _, x in t.progress_segs(dict(base, state="running")))
+        self.assertIn("Count: 1.00M tok   Rate: 12.4k tok/s   Avg: 9.00k tok/s", detail)
+
+    def test_gpu_pct_column_and_share_math(self):
+        self.assertEqual(t.gpu_alloc_pct([[0, 0.25, 0]], {0: [20, 0]}), 80.0)
+        self.assertEqual(t.gpu_alloc_pct([[0, 1, 0], [1, 1, 0]], {0: [100, 0], 1: [50, 0]}), 75.0)
+        self.assertEqual(t.gpu_alloc_pct([[0, 1, 0], [1, 1, 0]], {0: [90, 0], 1: [None, 0]}), 90.0)  # only known GPUs count
+        self.assertIsNone(t.gpu_alloc_pct([[0, 0.5, 0]], {}))
+        j = dict(state="running", cancel=0, cpus=2, cores="0,1", gpus=0.5, gpu=json.dumps([[0, 0.5, 4000]]), prio=0, host="h1",
+                 id="abcd1234", t=60, attempt=1, retries=0, name="n", cmd="c", cpu_pct=40.0, gpu_pct=63.4, now=time.time())
+        head, text = t.JOB_HEAD, "".join(x for _, x in t.job_segs(j))
+        cell = lambda name: text[:re.search(re.escape(name), head).end()].split()[-1]
+        self.assertEqual((cell("CPU%"), cell("GPU%"), cell("Rate")), ("40%", "63%", "-"))
+        self.assertIn("GPU%: 63% of its share", "".join(x for _, x in t.meta_segs(j)))
+        text = "".join(x for _, x in t.job_segs(dict(j, gpu_pct=None, gpu=None, gpus=0)))
+        self.assertEqual(cell("GPU%"), "-")
+        old_host = t.job_times(dict(j, started=time.time() - 5), ({}, {"h1": {"abcd1234": [40.0, 900]}}))  # sends no GPU%
+        self.assertEqual((old_host["cpu_pct"], old_host["rss_mb"], old_host["gpu_pct"]), (40.0, 900, None))
+
+    def test_blank_line_between_active_and_history(self):
+        J = lambda st: dict(state=st)
+        self.assertEqual(t.history_start([J("running"), J("queued"), J("done"), J("error")]), 2)
+        self.assertIsNone(t.history_start([J("running"), J("queued")]))  # nothing finished: no line
+        self.assertIsNone(t.history_start([J("done"), J("error")]))  # only history (or H hides it): no line
+        self.assertIsNone(t.history_start([]))
+        self.assertEqual(t.window_rows(5, 0, 10, 2), [0, 1, None, 2, 3, 4])
+        self.assertEqual(t.window_rows(5, 0, 3, 2), [0, 1, None])  # the line takes a row of the window
+        self.assertEqual(t.window_rows(5, 2, 10, 2), [2, 3, 4])  # not as the window's first row
+        self.assertEqual(t.window_rows(5, 0, 10, None), [0, 1, 2, 3, 4])
+
     def test_queued_rows_are_dimmed(self):
         j = dict(state="queued", cancel=0, cpus=1, prio=0, host="h1", id="abcd1234", t=0, name="n", cmd="c")
         segs = t.job_segs(j)
@@ -1288,6 +1683,8 @@ LLAMA_RANK = [236, 221, 236, 226, 231, 216, 211, 206, 196, 201, 191, 186, 181, 1
 # mina-llama: Ryzen 9 9955HX in an LXC that has CPUs 2-31 of 32: two L3 groups (CCD) of 8 cores; cores 0 and 1 keep only
 # their second threads (16, 17). A core is named by its lowest sibling, present or not, as sysfs lists them.
 LLAMA = {c: (c % 16, 0 if c % 16 < 8 else 8, LLAMA_RANK[c % 16]) for c in range(2, 32)}
+# mina-llama again, 2026-11-27: the LXC now has CPUs 0-29 (lscpu -e: CPU N and N+16 share a core, CCD0 = 0-7,16-23)
+LLAMA2 = {c: (c % 16, 0 if c % 16 < 8 else 8, LLAMA_RANK[c % 16]) for c in range(30)}
 
 
 class TestPickCores(unittest.TestCase):
@@ -1340,6 +1737,31 @@ class TestPickCores(unittest.TestCase):
     def test_cpus_near_the_gpu(self):
         self.assertEqual(sorted(t.pick_cores(2, range(24), BIGD, local={6, 7, 8, 18})), [6, 7])
         self.assertEqual(len(t.pick_cores(6, range(24), BIGD, local={6, 7})), 6)  # too few near it: anywhere
+
+    def test_pair_fills_one_l3_groups_threads_first(self):
+        """"smt": "pair": a 16-CPU job on the 9955HX takes CCD0's 16 threads (0-7,16-23), not one thread of all 16 cores."""
+        self.assertEqual(t.cpu_list(t.pick_cores(16, range(30), LLAMA2)), "0-15")  # spread, the default
+        self.assertEqual(t.cpu_list(t.pick_cores(16, range(30), LLAMA2, pair=True)), "0-7,16-23")
+        got = t.pick_cores(8, range(30), LLAMA2, pair=True)  # both threads of 4 cores, in one group
+        self.assertEqual((len({LLAMA2[c][0] for c in got}), len({LLAMA2[c][1] for c in got})), (4, 1))
+        got = t.pick_cores(5, range(30), LLAMA2, pair=True)  # odd: the fifth CPU is a third core's first thread
+        self.assertEqual(len({LLAMA2[c][0] for c in got}), 3)
+        free, jobs = list(range(30)), []
+        for n in (16, 8, 6):  # CCD0, then CCD1's threads; a job never spreads over a core another job has
+            jobs.append(t.pick_cores(n, free, LLAMA2, pair=True))
+            free = [c for c in free if c not in jobs[-1]]
+        self.assertEqual([t.cpu_list(j) for j in jobs[:1]], ["0-7,16-23"])
+        self.assertEqual(len({LLAMA2[c][1] for c in jobs[1] + jobs[2]}), 1)
+        self.assertFalse({LLAMA2[c][0] for c in jobs[1]} & {LLAMA2[c][0] for c in jobs[2]})
+        self.assertEqual(sorted(t.pick_cores(30, range(30), LLAMA2, pair=True)), list(range(30)))
+        self.assertEqual(t.pick_cores(3, [4, 1, 7, 9], {}, pair=True), [1, 4, 7])  # no topology: as before
+        # the older container (2-31): core 0 and 1 have one thread each, the pair still stays in CCD0
+        self.assertEqual({LLAMA[c][1] for c in t.pick_cores(14, range(2, 32), LLAMA, pair=True)}, {0})
+
+    def test_shrink_pair_keeps_whole_cores(self):
+        busy = {0: 90, 16: 80, 1: 50, 17: 10, 6: 5}
+        self.assertEqual(t.shrink_cores([0, 16, 1, 17, 6], 2, LLAMA2, busy, pair=True), [0, 16])
+        self.assertEqual(t.shrink_cores([0, 16, 1, 17, 6], 2, LLAMA2, busy), [0, 1])
 
     def test_shrink_keeps_one_thread_per_core_in_the_busiest_group(self):
         busy = {0: 90, 12: 80, 1: 50, 13: 10, 6: 5}
@@ -1726,6 +2148,23 @@ class TestDelivery(LoopbackHost):
         t.rpc(dict(submit=[late]))  # the lost copy turns up after all
         self.assertIsNone(self.host_state(jid))
 
+    def test_force_cancel_while_host_is_down_reaches_it_when_back(self):
+        jid = t.add_job(self.db, dict(name="x", cmd="true"), host="h1")
+        t.sync_host("h1")
+        t.hdb().execute("UPDATE jobs SET state='running' WHERE id=?", (jid,))  # it started there
+        self.mode = "down"
+        t.cancel(self.db, jid, force=True)
+        self.assertEqual(self.row(jid)[1], "cancelled")  # declared on the server; the host was not asked
+        self.assertIn("cancelled", self.kinds())
+        self.mode = "ok"
+        t.sync_host("h1")
+        self.assertEqual(t.hdb().execute("SELECT cancel, state FROM jobs WHERE id=?", (jid,)).fetchone()[:],
+                        (1, "running"))  # flagged: its watchdog kills it
+        self.assertEqual(self.row(jid)[1], "cancelled")
+        self.assertEqual(self.row(jid)[5], 0)  # the host heard the flag: it is not re-sent
+        t.sync_host("h1")
+        self.assertFalse(self.sent[-1][1].get("cancel"))
+
 
 class TestFinalPull(LoopbackHost):
     def setUp(self):
@@ -1976,7 +2415,7 @@ class TestTree(unittest.TestCase):
         out = t.tree_order(rows)  # no recursion limit
         self.assertEqual(len(out), 1500)
         widths = {len("".join(x for _, x in t.name_segs(j))) for j in out}
-        self.assertEqual(widths, {t.NAME_MAX + out[0]["tree_w"]})  # every row the same width
+        self.assertEqual(widths, {t.NAME_W})  # every row the same width, the prefix included
         self.assertTrue(all(t.name_segs(j)[1][1].startswith(j["name"]) for j in out))  # names never cut
 
     def test_header_widens_with_the_tree(self):

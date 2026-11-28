@@ -36,7 +36,8 @@ changing the code.
   are conditional `UPDATE … WHERE state='queued'`.
 - **Watchdog liveness = flock** on `run/ID.lock`, inherited from the agent. No pid checks.
 - **Claims** (`cores`, `mem_claim`, `gpu` on a running job) are set by `schedule` (start, resume) and changed only by
-  `set_claims` (conditional update on the old values + `adjust` event); `finish` clears them. Adjusting lives in the
+  `set_claims` (conditional update on the old values + `adjust` event) or, by hand (`tshed claim`), `user_claims`
+  (read, check and write in one `BEGIN IMMEDIATE` transaction + `adjust` event, then `adjust=0`); `finish` clears them. Adjusting lives in the
   agent, never the server: the host keeps fitting claims while the server is away.
 - **Core placement** goes through `pick_cores` (topology from `cpu_topology`, sysfs; `{}` = flat, the old in-order
   behaviour) and shrinking through `shrink_cores`. Tests stub `cpu_topology` to `{}` in `Base`: never let a test read

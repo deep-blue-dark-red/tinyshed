@@ -17,6 +17,7 @@ Jobs claim cores, RAM and GPUs (a share of one, or several); the agent fits runn
 
 Progress checkpoints: a job writes `DONE/TOTAL message` to $TINYSHED_PROGRESS (or runs `tshed progress`);
 --stall kills a job that stops checkpointing, --expect sets the timeout to twice the expected runtime.
+`tshed progress --count N --unit tok` (or `N tok` in $TINYSHED_COUNT) reports a cumulative counter: tshed shows its rate.
 
 Callbacks: put functions in ~/.tinyshed/hooks.py (server and/or host), each taking one event dict:
   OnJobQueued OnJobStart OnJobCompletion OnJobError OnJobTimeout OnJobOOM OnJobStalled OnJobLost OnJobCancel
@@ -38,13 +39,14 @@ HOOKS = {"queued": "OnJobQueued", "start": "OnJobStart", "done": "OnJobCompletio
          "released": "OnJobReleased", "reallocated": "OnJobReallocated"}
 # job fields that travel server -> host, with defaults
 # stall: None = derived from expect once the job reports a total, 0 = off
-# stall_off: a live toggle that overrides stall (and --stall-on-log) without losing the submitted limit
+# stall_off: a live toggle that overrides stall without losing the submitted limit; stall_on_log: unused (output always counts)
 # gpus: GPUs claimed (a share of one below 1, else a whole count); vram_mb: per GPU, 0 = the claimed share of its memory
 # adjust: 0 = keep the claims as submitted (no fitting to measured usage)
 SPEC = dict(name=None, cmd=None, cwd=None, env=None, prio=0, cpus=1, mem_mb=0, timeout=0, retries=0,
             retry_on="error,lost", retry_delay=30, created=None, expect=0, stall=None, stall_on_log=0, stall_off=0, trace_lines=0, work=0,
             owner=None, origin=None, gpus=0, vram_mb=0, adjust=1)  # owner: who submitted (owner_origin); origin: JSON of where from
 PROGRESS_EVERY = 30  # seconds: a changed checkpoint becomes a `progress` event at most this often
+RATE_WINDOW = 60  # seconds of running time a job's current rate (tshed progress --count) is measured over
 DISK_MIN_GB = 2  # free space on ~ or /tmp below this is critical (OnCriticalDisk)
 DISK_REWARN_S = 3600  # while a path stays critical, re-emit the event at most this often
 
@@ -248,6 +250,47 @@ def parse_progress(s):
     return float(m[1]), float(m[2]) if m[2] else 100.0, rest.strip()
 
 
+def parse_count(s):
+    """A counter line 'NUMBER [UNIT]' (tshed progress --count, $TINYSHED_COUNT) -> (count, unit or None);
+    None when it does not start with a finite number."""
+    head, _, unit = (s or "").strip().partition(" ")
+    try:
+        n = float(head)
+    except ValueError:
+        return None
+    return (n, unit.strip()[:16] or None) if math.isfinite(n) else None
+
+
+class Rate:
+    """Throughput of a cumulative counter against running time (the watchdog's clock, pauses left out): `now` over
+    the last RATE_WINDOW s (or all of it, if shorter), `avg` from the first count to the latest. A counter that
+    goes down (the job started counting again) starts over."""
+
+    def __init__(self, window=None):
+        self.window, self.first, self.recent = window or RATE_WINDOW, None, []
+
+    def add(self, t, n):
+        if self.recent and n < self.recent[-1][1]:
+            self.first, self.recent = None, []
+        if self.first is None:
+            self.first = (t, n)
+        self.recent.append((t, n))
+        while len(self.recent) > 1 and self.recent[1][0] <= t - self.window:  # recent[0]: the newest one a window back
+            self.recent.pop(0)
+
+    @staticmethod
+    def _per(a, b):
+        return (b[1] - a[1]) / (b[0] - a[0]) if b[0] - a[0] >= 1 else None
+
+    @property
+    def now(self):
+        return self._per(self.recent[0], self.recent[-1]) if self.recent else None
+
+    @property
+    def avg(self):
+        return self._per(self.first, self.recent[-1]) if self.recent else None
+
+
 # ───────────────────────────────────────────────────────────────── host: state
 
 HOST_SCHEMA = """
@@ -258,7 +301,8 @@ CREATE TABLE IF NOT EXISTS jobs(
   started REAL, ended REAL, peak_mb INT, cancel INT DEFAULT 0, force INT DEFAULT 0,
   expect REAL DEFAULT 0, stall REAL, stall_on_log INT DEFAULT 0, stall_off INT DEFAULT 0, progress TEXT, beat REAL, trace_lines INT DEFAULT 0,
   pause INT DEFAULT 0, paused_at REAL, paused_s REAL DEFAULT 0, work INT DEFAULT 0, owner TEXT, origin TEXT,
-  gpus REAL DEFAULT 0, vram_mb INT DEFAULT 0, adjust INT DEFAULT 1, gpu TEXT, mem_claim INT);
+  gpus REAL DEFAULT 0, vram_mb INT DEFAULT 0, adjust INT DEFAULT 1, gpu TEXT, mem_claim INT,
+  cnt REAL, cnt_unit TEXT, rate REAL, rate_avg REAL);
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, prio DESC, created);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, job TEXT, kind TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -276,7 +320,8 @@ def hdb():
                       ("progress", "TEXT"), ("beat", "REAL"), ("trace_lines", "INT DEFAULT 0"),
                       ("pause", "INT DEFAULT 0"), ("paused_at", "REAL"), ("paused_s", "REAL DEFAULT 0"), ("work", "INT DEFAULT 0"),
                       ("owner", "TEXT"), ("origin", "TEXT"),
-                      ("gpus", "REAL DEFAULT 0"), ("vram_mb", "INT DEFAULT 0"), ("adjust", "INT DEFAULT 1"), ("gpu", "TEXT"), ("mem_claim", "INT")):
+                      ("gpus", "REAL DEFAULT 0"), ("vram_mb", "INT DEFAULT 0"), ("adjust", "INT DEFAULT 1"), ("gpu", "TEXT"), ("mem_claim", "INT"),
+                      ("cnt", "REAL"), ("cnt_unit", "TEXT"), ("rate", "REAL"), ("rate_avg", "REAL")):  # throughput (progress --count)
         if col not in have:
             try:
                 db.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (col, decl))
@@ -355,12 +400,111 @@ def nvidia_smi(*args):
         return ""
 
 
+APPLE_GPU_MEM = 0.75  # of RAM: about what Metal lets GPU allocations reach on Apple Silicon (recommendedMaxWorkingSetSize)
+
+
+def ioreg_gpu():
+    """ioreg's GPU accelerator entry (Apple Silicon's AGX), or '' where there is none."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        return subprocess.run(["ioreg", "-r", "-d", "1", "-c", "IOAccelerator"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def apple_util(text):
+    """The Apple GPU's utilization from its driver's counters (ioreg, no root): Device − Renderer − Tiler Utilization %,
+    the part of the device's busy time that is not the graphics pipeline, at least 0; None without the counters."""
+    u = {k: int(v) for k, v in re.findall(r'"(Device|Renderer|Tiler) Utilization %" *= *(\d+)', text or "")}
+    return max(0, u["Device"] - u.get("Renderer", 0) - u.get("Tiler", 0)) if "Device" in u else None
+
+
+def parse_apple_gpu(text, ram_mb):
+    """An Apple Silicon GPU as status lists GPUs, from ioreg (no root): index 0, 'Apple M4 Pro (20-core GPU)', its
+    utilization (apple_util), the memory GPU work has in use and APPLE_GPU_MEM of RAM as its total (memory is unified);
+    None when ioreg shows no utilization (an Intel Mac's GPU, or none)."""
+    util = apple_util(text)
+    if util is None:
+        return None
+    model = re.search(r'"model" = "([^"]+)"', text)
+    ncore = re.search(r'"gpu-core-count" = (\d+)', text)
+    used = re.search(r'"In use system memory"=(\d+)', text)
+    name = (model[1] if model else "Apple GPU") + (" (%s-core GPU)" % ncore[1] if ncore else "")
+    return dict(index=0, name=name, util=util, mem_used=int(used[1]) >> 20 if used else None,
+                mem_total=int(ram_mb * APPLE_GPU_MEM) if ram_mb else None, power=None)
+
+
+def ioreg_gpu_clients():
+    """ioreg's GPU user clients (one per Metal device a process opened), or '' off macOS."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        return subprocess.run(["ioreg", "-r", "-l", "-w", "0", "-c", "AGXDeviceUserClient"], capture_output=True, text=True,
+                              timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def parse_agx_clients(text):
+    """{client id: (pid, GPU time in ns)} from ioreg's AGXDeviceUserClient entries (one per Metal device a process
+    opened): the entry's `id 0x…`, its creator ("pid 396, WindowServer") and the GPU time its command queues have
+    accumulated, whether listed inside AppUsage or as accumulatedGPUTime lines of their own."""
+    out = {}
+    for blk in re.split(r"\+-o ", text or "")[1:]:
+        cid, pid = re.search(r"id (0x[0-9a-fA-F]+)", blk.split("\n", 1)[0]), re.search(r'"IOUserClientCreator" = "pid (\d+)', blk)
+        if cid and pid:
+            out[cid[1]] = (int(pid[1]), sum(int(x) for x in re.findall(r'"accumulatedGPUTime" *= *(\d+)', blk)))
+    return out
+
+
+_agx = [None]  # the previous GPU-time sample (monotonic time, {client id: (pid, ns)}): per-process use is the change since
+
+
+def apple_gpu_procs():
+    """gpu_procs() for Apple Silicon: ({0: [util %, memory in use MB]}, [[pid, sid, 0, MB, util %]]). A process's
+    util is the GPU time its clients accumulated since the previous call over the time between them (each client
+    diffed on its own; one new since then counts all of its time), in % of the GPU; memory in use is split by those
+    shares. The first call has nothing to diff: no processes."""
+    ag = apple_gpu()
+    if not ag:
+        return {}, []
+    t, now = time.monotonic(), parse_agx_clients(ioreg_gpu_clients())
+    prev, _agx[0] = _agx[0], (t, now)
+    gpus = {0: [ag["util"], ag["mem_used"]]}
+    if prev is None or t - prev[0] < 0.2:
+        return gpus, []
+    used = {}
+    for cid, (pid, ns) in now.items():
+        old = prev[1].get(cid)
+        used[pid] = used.get(pid, 0) + max(0, ns - (old[1] if old and old[0] == pid else 0))
+    span, tot = (t - prev[0]) * 1e9, sum(used.values())
+    sids = pid_sids(set(used))
+    return gpus, [[pid, sids.get(pid), 0, round((ag["mem_used"] or 0) * ns / tot) if tot else 0, round(100 * ns / span, 1)]
+                  for pid, ns in sorted(used.items())]
+
+
+def apple_host():
+    """Whether this machine has an Apple Silicon GPU tshed can read (then every job gets a GPU%, -g or not)."""
+    return apple_util(ioreg_gpu()) is not None
+
+
+def apple_gpu():
+    try:
+        ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") >> 20
+    except (OSError, ValueError):
+        ram = None
+    return parse_apple_gpu(ioreg_gpu(), ram)
+
+
 def gpu_inventory(cfg):
-    """{index: memory MB} of the GPUs jobs may claim: every NVIDIA GPU, or only config `gpus` ("0-1", "" = none).
-    Asked of nvidia-smi at most once a minute."""
+    """{index: memory MB} of the GPUs jobs may claim: every NVIDIA GPU (else an Apple Silicon GPU, index 0), or only
+    config `gpus` ("0-1", "" = none). Asked of nvidia-smi / ioreg at most once a minute."""
     if time.time() - _gpu_inv[0] > 60:
         out = nvidia_smi("--query-gpu=index,memory.total,pci.bus_id", "--format=csv,noheader,nounits")
         inv, local = {}, {}
+        if not out and (ag := apple_gpu()):
+            inv[0] = ag["mem_total"] or VRAM_UNKNOWN
         for line in out.splitlines():
             f = [x.strip() for x in line.split(",")]
             if len(f) == 3 and f[0].isdigit() and f[1].isdigit():
@@ -421,6 +565,14 @@ def cpu_topology(cfg):
     return out
 
 
+SMT_MODES = ("spread", "pair")  # config.json "smt": one thread per physical core first (default), or both threads of a core
+
+
+def smt_pair(cfg):
+    """Whether this host places jobs on both threads of a core before the next core (config.json `"smt": "pair"`)."""
+    return cfg.get("smt") == "pair"
+
+
 def cpu_list(cpus):
     """[0, 1, 2, 12, 13] -> '0-2,12-13'"""
     out, run = [], []
@@ -434,11 +586,13 @@ def cpu_list(cpus):
     return ",".join("%d-%d" % (r[0], r[-1]) if len(r) > 1 else "%d" % r[0] for r in out)
 
 
-def pick_cores(need, free, topo, fast=True, pack=True, local=None):
+def pick_cores(need, free, topo, fast=True, pack=True, local=None, pair=False):
     """Which of the free CPUs a job of `need` CPUs gets, greedily (no solver), best first:
     1. distinct physical cores that are wholly free (no other job on a sibling thread), from as few L3 groups as
        possible: the group that fits the job most tightly (pack), or the fastest group that fits (not pack: GPU jobs,
        whose feeder threads want fast cores and an L3 of their own); a job bigger than any group takes whole groups first;
+       pair (the host's `"smt": "pair"`): every thread of each such core, both of one before the next, so a job fills
+       an L3 group's threads (0-7,16-23 on a 16-core Zen) before it spills into the next group;
     2. then the other threads of the cores it took (it shares a core with itself);
     3. last, threads on cores another job already uses.
     fast: the faster cores first (a group's speed is its best core's rank), else the slower ones (CPU-only jobs on a GPU
@@ -459,10 +613,11 @@ def pick_cores(need, free, topo, fast=True, pack=True, local=None):
     order = lambda c: (sign * info(c)[2], c)
     whole = {k: min((x for x in m if x in fs), key=order) for k, m in members.items() if all(x in idle for x in m) and any(x in fs for x in m)}
     groups = {}
-    for k, first in whole.items():
-        groups.setdefault(info(first)[1], []).append(first)
-    for g in groups.values():
-        g.sort(key=order)
+    for k, first in whole.items():  # per core: its best free thread, and with pair its other free threads after it
+        ths = [first] + (sorted((x for x in members[k] if x in fs and x != first), key=order) if pair else [])
+        groups.setdefault(info(first)[1], []).append(ths)
+    for g, cs in groups.items():  # a group's CPUs, fastest core first; its size is counted in CPUs
+        groups[g] = [x for ths in sorted(cs, key=lambda ths: order(ths[0])) for x in ths]
     speed = {g: sign * max(info(c)[2] for c in cs) for g, cs in groups.items()}
     picked, left = [], need
     while left and groups:
@@ -480,9 +635,10 @@ def pick_cores(need, free, topo, fast=True, pack=True, local=None):
     return (picked + own + rest)[:need]
 
 
-def shrink_cores(mine, want, topo, busy):
+def shrink_cores(mine, want, topo, busy, pair=False):
     """The `want` CPUs a job keeps of `mine` when its core claim is cut: one thread per physical core before both
-    threads of one, in the L3 groups it used most, its busiest cores first. busy: {cpu: busy ticks in the window}."""
+    threads of one (pair: every thread of a core before the next core), in the L3 groups it used most, its busiest
+    cores first. busy: {cpu: busy ticks in the window}."""
     info = lambda c: topo.get(c) or (("cpu", c), 0, 0)
     group_use, by_core = {}, {}
     for c in mine:
@@ -490,6 +646,8 @@ def shrink_cores(mine, want, topo, busy):
         by_core.setdefault(info(c)[0], []).append(c)
     threads = [sorted(cs, key=lambda c: (-busy.get(c, 0), c)) for cs in by_core.values()]
     threads.sort(key=lambda cs: (-group_use[info(cs[0])[1]], -sum(busy.get(c, 0) for c in cs), cs[0]))
+    if pair:
+        return sorted([c for cs in threads for c in cs][:want])
     keep = [cs[0] for cs in threads][:want]
     keep += sorted((c for cs in threads for c in cs[1:]), key=lambda c: (-group_use[info(c)[1]], -busy.get(c, 0), c))[:want - len(keep)]
     return sorted(keep)
@@ -572,7 +730,8 @@ def check_cfg(cfg):
                        ("mem", lambda c: c.get("mem") and size(c["mem"])), ("slack", slack),
                        ("auto_reallocate", lambda c: _bool("auto_reallocate")),
                        ("reallocate_queued", lambda c: _bool("reallocate_queued")),
-                       ("down_after", _down_after)):
+                       ("down_after", _down_after),
+                       ("smt", lambda c: c.get("smt") in (None,) + SMT_MODES or (_ for _ in ()).throw(ValueError("must be %s" % " or ".join(SMT_MODES))))):
         try:
             check(cfg)
         except (AttributeError, TypeError, ValueError) as e:
@@ -879,32 +1038,14 @@ def repin(sid, cores):
                         setaff(int(tid), want)
 
 
-STALL_FLOOR = 10  # seconds: the shortest derived stall limit (the watchdog looks once a second)
-
-
-def stall_limit(j, step, slack=0.0):
-    """Seconds without a checkpoint before the job counts as stalled; 0 = no limit. stall_off overrides everything.
-    Unset --stall with --expect: twice the time the expected rate allows for the progress the last checkpoint made
-    (step = its share of TOTAL), so a job reporting every item, every 1000th item or every 10% is judged by its stride,
-    plus slack = how far ahead of the expected pace it was at that checkpoint: items are rarely equal, and a job
-    that banked time on cheap ones must not die on the first expensive one. step None (no total yet, or the job
-    reported 100% and is finishing up) = no derived limit; the timeout still applies."""
+def stall_limit(j):
+    """Seconds without a checkpoint or output (counted from the start until the first) before the job is stalled;
+    0 = no limit. --stall if given, else a quarter of --expect and at least 20 min, else none. stall_off overrides it."""
     if j.get("stall_off"):
         return 0
-    if j["stall"] is not None:
+    if j.get("stall") is not None:
         return j["stall"]
-    return max(STALL_FLOOR, 2 * j["expect"] * step + max(0.0, slack)) if j["expect"] and step else 0
-
-
-def next_stride(last_f, step, slack, f, ran, expect):
-    """Fold a checkpoint at share f of TOTAL, `ran` seconds into the run, into (last_f, step, slack) for stall_limit."""
-    if f >= 1:  # reported complete: what follows (saving, eval) has no stride to judge it by
-        return f, None, 0.0
-    if f > last_f:
-        return f, f - last_f, f * expect - ran
-    if f < last_f:  # DONE went back: a new phase (or a new TOTAL) starts its own count, judged by its first step
-        return f, None, 0.0
-    return last_f, step, slack  # same DONE again: keep the stride
+    return max(1200, j["expect"] / 4) if j.get("expect") else 0
 
 
 def run_job(jid):
@@ -926,14 +1067,17 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
     log.write(("=== tshed %s attempt %d cores=%s%s %s ===\n" % (jid, j["attempt"], j["cores"], " gpus=" + gpu_ids if gpu else "",
                                                              time.strftime("%F %T"))).encode())
     log.flush()
-    with contextlib.suppress(OSError):  # a new attempt starts without checkpoints or traces
-        os.remove(prog)
+    cntp = P("run", jid + ".count")
+    for f in (prog, cntp):  # a new attempt starts without checkpoints, counts or traces
+        with contextlib.suppress(OSError):
+            os.remove(f)
     shutil.rmtree(trace, ignore_errors=True)
     cmd = ["bash", "-c", j["cmd"]]
     if j["cores"] and shutil.which("taskset"):
         cmd = ["taskset", "-c", j["cores"]] + cmd
     env = dict(os.environ, **json.loads(j["env"] or "{}"))
-    env.update(TINYSHED_JOB=jid, TINYSHED_ATTEMPT=str(j["attempt"]), TINYSHED_CORES=j["cores"] or "", TINYSHED_PROGRESS=prog)
+    env.update(TINYSHED_JOB=jid, TINYSHED_ATTEMPT=str(j["attempt"]), TINYSHED_CORES=j["cores"] or "", TINYSHED_PROGRESS=prog,
+               TINYSHED_COUNT=cntp)
     if gpu:  # its GPUs, numbered as nvidia-smi numbers them (PCI bus order, not CUDA's default fastest-first)
         env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=gpu_ids, TINYSHED_GPUS=gpu_ids)
     if j["owner"]:  # a job that submits jobs submits them as its own owner
@@ -950,22 +1094,32 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
         log.write(("tshed: cannot start: %s\n" % e).encode())
         log.flush()
         return finish(db, jid, "error", rc=127, tail=str(e))
-    transition(db, jid, "start", pid=p.pid, progress=None, beat=None)
+    transition(db, jid, "start", pid=p.pid, progress=None, beat=None, cnt=None, cnt_unit=None, rate=None, rate_avg=None)
     deadline = time.monotonic() + j["timeout"] if j["timeout"] else None
-    kind, why, peak, tick, paused_at = None, "", 0, 0, None
+    kind, why, peak, rss, tick, paused_at = None, "", 0, 0, 0, None
     beat, seen, logsize = time.monotonic(), None, os.fstat(log.fileno()).st_size  # last checkpoint, progress file identity
-    line, saved, saved_at = None, None, 0.0  # checkpoint text, last recorded one
-    last_f, step, slack = 0.0, None, 0.0  # share of TOTAL at the last checkpoint, the share its step advanced, time banked
-    t0 = time.monotonic()  # start of the run, moved forward by paused time
-    live = {k: j[k] for k in ("stall", "stall_on_log", "stall_off", "expect")}  # stall_limit reads all four; toggles can change while the job runs
+    line, saved_at = None, 0.0  # checkpoint text
+    count, unit, cseen, rate, paused_total = None, None, None, Rate(), 0.0  # counter, its file's identity, throughput
+    snap = lambda: (line, count, unit, rate.now, rate.avg)
+    saved = snap()  # the last recorded one
+    live = {k: j[k] for k in ("stall", "stall_off", "expect", "mem_mb")}  # stall and RSS limits; `stall`/`claim` change them live
 
     def record():
         nonlocal saved, saved_at
-        saved, saved_at = line, time.monotonic()
-        transition(db, jid, "progress", progress=line, beat=time.time())
+        saved, saved_at = snap(), time.monotonic()
+        transition(db, jid, "progress", progress=line, beat=time.time(), cnt=count, cnt_unit=unit, rate=rate.now, rate_avg=rate.avg)
 
-    def poll():  # a checkpoint = any write to the progress file
-        nonlocal seen, beat, line, last_f, step, slack
+    def poll():  # a checkpoint = any write to the progress file or the counter file
+        nonlocal seen, beat, line, cseen, count, unit
+        with contextlib.suppress(OSError):
+            st = os.stat(cntp)
+            if (st.st_mtime_ns, st.st_ino, st.st_size) != cseen:
+                cseen, beat = (st.st_mtime_ns, st.st_ino, st.st_size), time.monotonic()
+                with open(cntp, errors="replace") as f:
+                    c = parse_count(f.read(256))
+                if c:  # anything else (a torn write) is still a heartbeat
+                    count, unit = c
+                    rate.add(time.monotonic() - paused_total, count)
         with contextlib.suppress(OSError):
             st = os.stat(prog)
             if (st.st_mtime_ns, st.st_ino, st.st_size) != seen:
@@ -974,9 +1128,6 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
                     text = " ".join(f.read(4096).split())[:200]
                 if text:  # empty: a torn write or a bare `touch`, still a heartbeat
                     line = text
-                    done, total, _ = parse_progress(text)
-                    if done is not None and total:
-                        last_f, step, slack = next_stride(last_f, step, slack, done / total, beat - t0, live["expect"])
 
     while kind is None:
         try:
@@ -986,16 +1137,15 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
             tick += 1
         poll()
         if tick % 2 == 0:  # `tshed stall` updates these in host.db; pick it up within ~2s
-            r = db.execute("SELECT stall, stall_on_log, stall_off FROM jobs WHERE id=?", (jid,)).fetchone()
+            r = db.execute("SELECT stall, stall_off, mem_mb FROM jobs WHERE id=?", (jid,)).fetchone()
             if r:
-                live.update(stall=r["stall"], stall_on_log=r["stall_on_log"], stall_off=r["stall_off"])
-        if live["stall_on_log"]:
-            n = os.fstat(log.fileno()).st_size
-            if n != logsize:
-                logsize, beat = n, time.monotonic()
-        if line != saved and time.monotonic() - saved_at >= PROGRESS_EVERY:
+                live.update(stall=r["stall"], stall_off=r["stall_off"], mem_mb=r["mem_mb"])
+        n = os.fstat(log.fileno()).st_size  # output counts as a checkpoint: a job that prints is not stalled
+        if n != logsize:
+            logsize, beat = n, time.monotonic()
+        if snap() != saved and (time.monotonic() - saved_at >= PROGRESS_EVERY or (saved[3] is None and rate.now is not None)):  # a first rate at once
             record()
-        limit = stall_limit(live, step, slack)
+        limit = stall_limit(live)
         if stop:
             kind = "cancelled"
         elif paused_at is not None:  # stopped: no clocks run; wait for cancel or for the agent to hand back cores
@@ -1007,18 +1157,19 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
                     repin(p.pid, r["cores"])
                     signal_session(p.pid, signal.SIGCONT)
                     d = time.monotonic() - paused_at
-                    deadline, beat, t0, paused_at = deadline and deadline + d, beat + d, t0 + d, None
+                    deadline, beat, paused_at, paused_total = deadline and deadline + d, beat + d, None, paused_total + d
                     log.write(("=== tshed: resumed after %.0fs, cores=%s %s ===\n" % (d, r["cores"], time.strftime("%F %T"))).encode())
                     log.flush()
         elif deadline and time.monotonic() > deadline:
             kind, why = "timeout", ": ran %.0fs" % j["timeout"]
         elif limit and time.monotonic() - beat > limit:
-            kind, why = "stalled", ": no checkpoint%s for %s" % (" or output" if live["stall_on_log"] else "", "%.0fs" % (time.monotonic() - beat))
+            kind, why = "stalled", ": no checkpoint or output for %.0fs" % (time.monotonic() - beat)
         elif tick % 2 == 0:
-            if j["mem_mb"] or tick % 10 == 0:
-                peak = max(peak, tree_rss_mb(p.pid))
+            if live["mem_mb"] or tick % 10 == 0:
+                rss = tree_rss_mb(p.pid)
+                peak = max(peak, rss)
             r = db.execute("SELECT cancel, pause FROM jobs WHERE id=?", (jid,)).fetchone()
-            if j["mem_mb"] and peak > j["mem_mb"]:
+            if live["mem_mb"] and rss > live["mem_mb"]:
                 kind = "oom"
             elif r["cancel"]:
                 kind = "cancelled"
@@ -1036,7 +1187,7 @@ def _run_job_body(db, j, jid, stop, log, prog, trace):
         kind = "done" if p.returncode == 0 else "error"
         kill_session(p.pid)  # no stragglers outlive the job, whatever process group they moved to
     poll()
-    if line != saved:  # the final event carries the last checkpoint
+    if snap() != saved:  # the final event carries the last checkpoint and rate
         record()
     finish(db, jid, kind, rc=p.returncode, peak_mb=peak, tail=log_tail(jid))
     shutil.rmtree(trace, ignore_errors=True)  # only meaningful while the job runs
@@ -1108,7 +1259,7 @@ def schedule(db, cfg, kids):
 
     def pick(n, gpu_job, gpu=None):  # GPU jobs: the fastest cores near their GPU; CPU jobs: packed, slow end first on GPU hosts
         local = set.union(*[gpu_local_cpus(g) or set(cores) for g, _, _ in gpu]) if gpu else None
-        return pick_cores(n, free, topo, fast=gpu_job or not inv, pack=not gpu_job, local=local)
+        return pick_cores(n, free, topo, fast=gpu_job or not inv, pack=not gpu_job, local=local, pair=smt_pair(cfg))
     for j in db.execute("SELECT id, cpus, mem_mb, gpus, vram_mb, force, state FROM jobs WHERE cancel=0 AND ((state='queued' AND "
                         "(force=1 OR not_before<=?)) OR (state='paused' AND pause=0)) ORDER BY force DESC, prio DESC, created, id",
                         (time.time(),)).fetchall():
@@ -1211,8 +1362,8 @@ def gpu_procs():
         f = [x.strip() for x in line.split(",")]
         if len(f) == 4 and f[0].isdigit():
             gpus[int(f[0])], by_uuid[f[1]] = [num(f[2]), num(f[3])], int(f[0])
-    if not gpus:
-        return {}, []
+    if not gpus:  # Apple Silicon: per process from the driver's GPU-time counters
+        return apple_gpu_procs()
     for line in nvidia_smi("--query-compute-apps=pid,gpu_uuid,used_memory", "--format=csv,noheader,nounits").splitlines():
         f = [x.strip() for x in line.split(",")]
         if len(f) == 3 and f[0].isdigit() and f[1] in by_uuid:
@@ -1267,6 +1418,57 @@ def job_gpu_usage(jobs, gpus, procs, holders=None):
     return out
 
 
+GPU_REPORT_EVERY = 5  # s between the GPU samples behind each job's GPU% (status, ls, dashboard)
+
+
+def gpu_holders(db):
+    """{GPU index: how many jobs hold it}: every running or paused job with a GPU, --no-adjust ones too."""
+    holders = {}
+    for (gpu,) in db.execute("SELECT gpu FROM jobs WHERE state IN ('running','paused') AND gpu IS NOT NULL"):
+        for g in {x[0] for x in json.loads(gpu)}:
+            holders[g] = holders.get(g, 0) + 1
+    return holders
+
+
+def gpu_alloc_pct(gpu, use):
+    """A job's GPU utilization as a percent of what it claims: the utilization of its GPUs (each in % of the whole GPU)
+    summed, over the shares it holds of them. 20% on a 0.25 share is 80; 150 on two whole GPUs is 75. Only GPUs whose
+    utilization is known count; None if none is."""
+    known = [(use[g][0], share) for g, share, _ in gpu if g in use and use[g][0] is not None and share > 0]
+    return round(sum(p for p, _ in known) / sum(sh for _, sh in known), 1) if known else None
+
+
+def report_gpus(db, st):
+    """While GPU jobs run (on Apple Silicon: any job): every GPU_REPORT_EVERY s, each one's GPU% from the latest GPU
+    sample (taken in the background, shared with adjust), into host.db meta `jobgpu`, which status() reads. A job with
+    a GPU claim: gpu_alloc_pct, in % of its share; one without (Apple): its processes' utilization, in % of the GPU."""
+    apple = apple_host()
+    rows = db.execute("SELECT id, pid, gpu FROM jobs WHERE state='running' AND pid IS NOT NULL" + ("" if apple else " AND gpu IS NOT NULL")).fetchall()
+    if not rows:
+        if st.pop("gpu_reported", None):
+            meta(db, "jobgpu", "{}")
+        return
+    now = time.time()
+    if now - st.get("gpu_rep_at", 0) >= GPU_REPORT_EVERY:
+        st["gpu_rep_at"] = now
+        sample_gpus_bg(st)
+    sample = st.get("gpu")
+    if not sample or sample[0] <= st.get("gpu_reported", 0):
+        return
+    st["gpu_reported"] = sample[0]
+    claims = {r["id"]: (r["pid"], json.loads(r["gpu"])) for r in rows if r["gpu"]}
+    use = job_gpu_usage(claims, sample[1], sample[2], gpu_holders(db))
+    out = {jid: gpu_alloc_pct(gpu, use.get(jid, {})) for jid, (_, gpu) in claims.items()}
+    by_sid = {}
+    for _, sid, _, _, pct in sample[2]:
+        if pct is not None:
+            by_sid[str(sid)] = by_sid.get(str(sid), 0.0) + pct
+    for r in rows:
+        if not r["gpu"]:  # Apple, no claim: what its processes use, of the whole GPU (None until per-process readings exist)
+            out[r["id"]] = round(by_sid.get(str(r["pid"]), 0.0), 1) if sample[2] else None
+    meta(db, "jobgpu", json.dumps(dict(at=sample[0], jobs=out)))
+
+
 def sample_gpus_bg(st):
     """Take a GPU sample in a thread (pmon blocks for a second); adjust() uses the latest one."""
     if st.get("gpu_busy"):
@@ -1312,11 +1514,7 @@ def adjust(db, cfg, st, ticks=None):
     if fresh:
         st["gpu_used"] = gsample[0]
         claims = {jid: (r["pid"], json.loads(r["gpu"])) for jid, r in rows.items() if r["gpu"]}
-        holders = {}  # every job holding a GPU counts, --no-adjust and paused ones too
-        for (gpu,) in db.execute("SELECT gpu FROM jobs WHERE state IN ('running','paused') AND gpu IS NOT NULL"):
-            for g in {x[0] for x in json.loads(gpu)}:
-                holders[g] = holders.get(g, 0) + 1
-        gpu_use = job_gpu_usage(claims, gsample[1], gsample[2], holders)
+        gpu_use = job_gpu_usage(claims, gsample[1], gsample[2], gpu_holders(db))  # every holder counts, --no-adjust and paused too
     else:
         gpu_use = {}
     try:
@@ -1376,7 +1574,7 @@ def adjust(db, cfg, st, ticks=None):
             if want < len(mine):
                 ticks = ticks if ticks is not None else per_core_ticks()
                 d = lambda c, i: ticks.get(c, [0, 0])[i] - w["ticks"].get(c, [0, 0])[i]
-                keep = shrink_cores(mine, want, cpu_topology(cfg), {c: d(c, 0) - d(c, 1) for c in mine})
+                keep = shrink_cores(mine, want, cpu_topology(cfg), {c: d(c, 0) - d(c, 1) for c in mine}, pair=smt_pair(cfg))
                 upd["cores"] = ",".join(map(str, keep))
             if r["mem_claim"]:
                 want = fitted(w["rss"] / (1 - k), MEM_STEP, MEM_STEP)
@@ -1409,6 +1607,73 @@ def set_claims(db, jid, r, why, upd, peak):
     if n and "cores" in upd:
         repin(r["pid"], upd["cores"])
     return bool(n)
+
+
+CLAIM_KEYS = ("cpus", "mem_mb", "gpus", "vram_mb")
+
+
+def fmt_mb(mb):
+    """1536 -> '1.5G', 800 -> '800M': the inverse of size() for claims (whole G when exact)."""
+    if mb >= 1024:
+        g = mb / 1024
+        return ("%dG" if g == int(g) else "%.1fG") % g
+    return "%dM" % mb
+
+
+def user_claims(db, cfg, jid, want):
+    """`tshed claim`: set a job's claims by hand; want holds any of CLAIM_KEYS. A waiting job's claims change for when
+    it starts. A running or paused job's held claims change at once if the host has them free (cores are added or
+    dropped and the job re-pinned; RAM is also its RSS limit); it keeps the GPUs it holds, only their share and VRAM
+    change. Auto-fit is turned off for the job, so what was set stays. Returns the job's state; Fail says what is short."""
+    with tx(db):
+        r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        if not r:
+            raise Fail("%s is not on this host" % jid)
+        if r["state"] in TERMINAL + ("moved",):
+            raise Fail("%s is %s: only waiting, running or paused jobs can change claims" % (jid, r["state"]))
+        upd = {k: want[k] for k in CLAIM_KEYS if k in want}
+        upd["adjust"] = 0
+        if r["state"] in ("running", "paused"):
+            if "cpus" in want and r["cores"]:  # paused: no cores held, it resumes with cpus cores
+                mine, n = parse_cores(r["cores"]), max(1, int(want["cpus"]))
+                if n > len(mine):
+                    free = [c for c in host_cores(cfg) if c not in used_cores(db)]
+                    if n - len(mine) > len(free):
+                        raise Fail("%d more cores wanted, %d free" % (n - len(mine), len(free)))
+                    mine += pick_cores(n - len(mine), free, cpu_topology(cfg), fast=bool(r["gpus"]), pack=not r["gpus"], pair=smt_pair(cfg))
+                upd["cores"] = ",".join(map(str, sorted(mine[:n])))
+            if "mem_mb" in want:
+                ram, mb = host_mem_mb(cfg), int(want["mem_mb"])
+                if ram and mb:
+                    left = ram - (mem_claimed(db) - (r["mem_claim"] or 0))
+                    if mb > left:
+                        raise Fail("%s RAM wanted, %s free" % (fmt_mb(mb), fmt_mb(max(0, left))))
+                upd["mem_claim"] = min(mb, ram) if ram and mb else None
+            if "gpus" in want or "vram_mb" in want:
+                held = json.loads(r["gpu"]) if r["gpu"] else []
+                g, vram_mb = float(want.get("gpus", r["gpus"])), int(want.get("vram_mb", r["vram_mb"]))
+                if len(held) != (0 if not g else 1 if g < 1 else int(round(g))):
+                    raise Fail("a started job keeps its %d GPU%s: only its share (below 1) and VRAM can change"
+                               % (len(held), "s" * (len(held) != 1)))
+                if held:
+                    inv, new = gpu_inventory(cfg), []
+                    free = gpu_free(db, inv)
+                    for i, share, vram in held:
+                        total = inv.get(i, vram)
+                        s2, v2 = min(g, 1.0), gpu_vram(g, vram_mb, total)
+                        fs, fv = (free[i][0] + share, free[i][1] + vram) if i in free else (s2, v2)
+                        if s2 > fs + EPS or v2 > fv:
+                            raise Fail("GPU %d: %.2f of it and %s VRAM free" % (i, fs, fmt_mb(fv)))
+                        new.append([i, s2, v2])
+                    upd["gpu"] = json.dumps(new)
+        before = {k: r[k] for k in upd}
+        db.execute("UPDATE jobs SET %s WHERE id=?" % ",".join(k + "=?" for k in upd), list(upd.values()) + [jid])
+        ev = emit(db, jid, "adjust", dict(why="user", before=before, after=upd, peak={}))
+        state = r["state"]
+    fire(ev)
+    if "cores" in upd and r["pid"]:
+        repin(r["pid"], upd["cores"])
+    return state
 
 
 def phone_home(db, cfg, st):
@@ -1454,6 +1719,45 @@ def keep_stalls_off(db):
             os.utime(path, None)
 
 
+def relayout(db, cfg):
+    """Re-place every running job's cores under the host's current placement (its `"smt"` mode changed): each job in
+    scheduling order (forced, prio, start) keeps its CPU count and picks again from what the jobs before it left,
+    then is re-pinned. A job that would get fewer CPUs than it holds (forced onto busy cores) keeps its own. Paused
+    jobs hold no cores; they get the new placement when they resume. Returns {job: new cores} of the jobs moved."""
+    cores, topo, inv, pair = host_cores(cfg), cpu_topology(cfg), gpu_inventory(cfg), smt_pair(cfg)
+    if not topo:
+        return {}
+    free, moved = list(cores), {}
+    for r in db.execute("SELECT * FROM jobs WHERE state='running' AND cores IS NOT NULL AND pid IS NOT NULL "
+                        "ORDER BY force DESC, prio DESC, started, id").fetchall():
+        mine = parse_cores(r["cores"])
+        gpu = json.loads(r["gpu"]) if r["gpu"] else None
+        local = set.union(*[gpu_local_cpus(g) or set(cores) for g, _, _ in gpu]) if gpu else None
+        new = pick_cores(len(mine), free, topo, fast=bool(r["gpus"]) or not inv, pack=not r["gpus"], local=local, pair=pair)
+        if len(new) < len(mine):
+            new = mine
+        free = [c for c in free if c not in new]
+        if sorted(new) != sorted(mine) and set_claims(db, r["id"], r, "smt " + ("pair" if pair else "spread"),
+                                                     dict(cores=",".join(map(str, sorted(new)))), {}):
+            moved[r["id"]] = cpu_list(new)
+    return moved
+
+
+def apply_smt(db, cfg, ast=None):
+    """Re-place running jobs when the host's placement mode differs from the one last applied (kept in host.db, so a
+    switch made while the agent was down or being upgraded still lands; never recorded = spread, how jobs were placed
+    before the mode existed). Returns {job: new cores}."""
+    mode = "pair" if smt_pair(cfg) else "spread"
+    if (meta(db, "smt") or "spread") == mode:
+        return {}
+    moved = relayout(db, cfg)
+    for jid, new in moved.items():
+        (ast or {}).get("jobs", {}).pop(jid, None)  # auto-fit starts a fresh window on the new cores
+        print("smt %s: %s re-pinned to %s" % (mode, jid, new), flush=True)
+    meta(db, "smt", mode)
+    return moved
+
+
 def agent():
     lock = try_lock(P("agent.lock"))
     if not lock:
@@ -1467,8 +1771,10 @@ def agent():
         try:
             cfg = load_cfg()
             reconcile(db)
+            apply_smt(db, cfg, ast)
             schedule(db, cfg, kids)
             adjust(db, cfg, ast)
+            report_gpus(db, ast)
             keep_stalls_off(db)
             phone_home(db, cfg, st)
             check_disk(db)
@@ -1758,6 +2064,13 @@ def status(db, cfg):
     cores = host_cores(cfg)
     pct = cpu_util(db, cores)
     job_live, mem_used_mb, mem_reserved_mb = job_usage(db)
+    try:  # each GPU job's GPU% (report_gpus): [CPU%, RSS MB, GPU% or None]
+        rep = json.loads(meta(db, "jobgpu") or "{}")
+    except ValueError:
+        rep = {}
+    fresh = time.time() - rep.get("at", 0) < 60
+    for jid, v in job_live.items():
+        v.append((rep.get("jobs") or {}).get(jid) if fresh else None)
     ghz = cpu_freq_ghz(cores)
     mem_total = mem_avail = None
     try:
@@ -1779,6 +2092,8 @@ def status(db, cfg):
                 gpus = [g for g in (parse_gpu(l) for l in r.stdout.splitlines() if l.strip()) if g]
         except (OSError, subprocess.SubprocessError):
             pass
+    if not gpus and (ag := apple_gpu()):
+        gpus = [ag]
     power = {k: round(v, 1) for k, v in power_parts(db, gpus).items()}
     battery = parse_battery(ioreg_battery())
     if battery:
@@ -1810,14 +2125,16 @@ def status(db, cfg):
 
 
 def topology_summary(cfg):
-    """{'l3': ['0-2,12-14', …], 'smt': True}: the host's L3 groups (CPUs jobs may use) and whether cores have siblings."""
+    """{'l3': ['0-2,12-14', …], 'smt': True, 'pair': False}: the host's L3 groups (CPUs jobs may use), whether cores have
+    siblings, and whether jobs get both threads of a core first (config `"smt": "pair"`)."""
     topo = cpu_topology(cfg)
     if not topo:
         return None
     groups = {}
     for c, (core, l3, _) in topo.items():
         groups.setdefault(l3, []).append(c)
-    return dict(l3=[cpu_list(g) for _, g in sorted(groups.items())], smt=len({v[0] for v in topo.values()}) < len(topo))
+    return dict(l3=[cpu_list(g) for _, g in sorted(groups.items())], smt=len({v[0] for v in topo.values()}) < len(topo),
+                pair=smt_pair(cfg))
 
 
 _disk_warned = [0.0]  # last alert time in memory too: on a full disk the meta row cannot be written
@@ -2134,6 +2451,13 @@ def _rpc(db, req):
                 fire(ev)
         keep_stalls_off(db)  # start the heartbeat at once, not at the agent's next tick
         out["stall_toggle"] = {jid: state_of(db, jid) for jid in req["stall_off"]}
+    if "claims" in req:  # claims set by hand (`tshed claim`), on a running job too
+        out["claimed"] = {}
+        for jid, want in req["claims"].items():
+            try:
+                out["claimed"][jid] = user_claims(db, cfg, jid, want)
+            except Fail as e:
+                out["claimed"][jid] = "error: %s" % e
     if "force" in req:  # start now, ignoring priority order and free cores; answer each job's state
         for jid in req["force"]:
             with tx(db):
@@ -2178,6 +2502,11 @@ def _rpc(db, req):
     if "config_set" in req:
         try:
             out["config"] = save_cfg(req["config_set"])
+        except (Fail, OSError) as e:
+            out["config_error"] = str(e)
+    if "config_put" in req:  # set some keys, keep the rest (idempotent: the same values again change nothing)
+        try:
+            out["config"] = save_cfg(dict(load_cfg(), **req["config_put"]))
         except (Fail, OSError) as e:
             out["config_error"] = str(e)
     if not agent_alive():  # self-heal: any contact from the server revives a dead agent
@@ -2487,8 +2816,9 @@ def _sync_host(db, name, extra):
                 offer(r)
         else:
             offer(r)
-    cancel = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE host=? AND sent=1 AND cancel=1 AND state NOT IN (%s)"
+    cancel = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE host=? AND sent=1 AND cancel=1 AND (state='cancelled' OR state NOT IN (%s))"
                                           % ",".join("?" * len(TERMINAL)), (name,) + TERMINAL)]
+    # 'cancelled' ones were forced (host down): still sent, so the host's own copy dies when it comes back
     # cancelled while a delivery's outcome was unknown: the host may hold it, so it hears the cancel too
     unsure = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE host=? AND sent=0 AND cancel=1 AND state='pending' AND tried>0", (name,))]
     req = dict(status=True, after=h["cursor"], submit=submit, cancel=cancel + unsure, **(extra or {}))
@@ -2521,6 +2851,8 @@ def _sync_host(db, name, extra):
             fire(dict(host=None, job=jid, kind="cancelled", ts=now, data=dict(id=jid, state="cancelled", final=True)))
     if gone:
         release_held(db)
+    for jid in res.get("cancelled") or {}:  # the host heard the flag (or refuses the job for good): stop re-sending it
+        db.execute("UPDATE jobs SET cancel=0 WHERE id=? AND host=? AND state='cancelled' AND cancel=1", (jid, name))
     st = dict(res["status"], skew=res["status"]["now"] - time.time())
     came_up = db.execute("UPDATE hosts SET seen=?, err=NULL, down_since=NULL, status=? WHERE name=? AND err IS NOT NULL", (time.time(), json.dumps(st), name)).rowcount
     if not came_up:
@@ -2933,7 +3265,8 @@ def pull_due_bg():
 
 # ───────────────────────────────────────────────────────────────── server: operations
 
-NAME_MAX = 16
+NAME_MAX = 18
+NAME_W = 18  # the jobs table's Name column, tree prefix included: the prefix takes room from the name
 
 
 def job_name(s):
@@ -3067,10 +3400,10 @@ def submit_parser(**kw):
                    "are fitted to the job's measured peak use every 2 minutes)")
     p.add_argument("-t", "--timeout", type=dur, default=0, help="runtime limit per attempt, e.g. 90s 30m 12h 2d (default: twice --expect)")
     p.add_argument("-x", "--expect", type=dur, default=0, help="expected runtime: sets the timeout to twice this, gives an ETA "
-                   "and, without --stall, a stall limit of twice the expected time for each checkpoint's progress (at least 10s)")
+                   "and, without --stall, a stall limit of a quarter of it (at least 20m)")
     p.add_argument("--stall", type=dur, help="kill the job (state stalled) after this long without a checkpoint "
-                   "(tshed progress / $TINYSHED_PROGRESS), counted from its start; 0 = never")
-    p.add_argument("--stall-on-log", action="store_true", help="log output also counts as a checkpoint (needs --stall)")
+                   "(tshed progress / $TINYSHED_PROGRESS) or any output, counted from its start; 0 = never")
+    p.add_argument("--stall-on-log", action="store_true", help=argparse.SUPPRESS)  # no-op: output always counts
     p.add_argument("--trace-lines", action="store_true", help="record each bash process's current line and command, for "
                    "`tshed where` (bash >= 4; costs ~0.1 ms per bash command)")
     p.add_argument("--after", action="append", default=[], metavar="ID[,ID…]", help="start only once all these jobs (ids, id "
@@ -3317,8 +3650,6 @@ def submit(db, argv, stage_now=False):
         raise Fail("--retries must be at least 0")
     if a.mem < 0 or a.expect < 0 or a.timeout < 0:
         raise Fail("--mem, --expect and --timeout must be non-negative")
-    if a.stall_on_log and not a.stall:
-        raise Fail("--stall-on-log needs --stall DURATION")
     if a.vram and not a.gpus:
         raise Fail("--vram needs --gpus")
     if a.host and not db.execute("SELECT 1 FROM hosts WHERE name=?", (a.host,)).fetchone():
@@ -3337,7 +3668,7 @@ def submit(db, argv, stage_now=False):
     st, cwd = stage_spec(a, jid)
     spec = dict(name=a.name, cmd=cmd[0] if len(cmd) == 1 else shlex.join(cmd), cwd=cwd, env=env,
                 prio=a.prio, cpus=a.cpus, mem_mb=a.mem, timeout=a.timeout or 2 * a.expect, retries=a.retries, retry_on=a.retry_on,
-                retry_delay=a.retry_delay, expect=a.expect, stall=a.stall, stall_on_log=int(a.stall_on_log),
+                retry_delay=a.retry_delay, expect=a.expect, stall=a.stall,
                 trace_lines=int(a.trace_lines), work=int(bool(st.get("git") or st.get("push"))), stage=st,
                 owner=owner, origin=json.dumps(origin), gpus=a.gpus, vram_mb=a.vram, adjust=int(not a.no_adjust))
     staged = None
@@ -3402,14 +3733,23 @@ def owner_cmd(db, part, as_json):
             print("  session   %s" % g["session_file"])
 
 
-def cancel(db, jid):
+def cancel(db, jid, force=False):
+    """Flag a job for cancellation. A job that reached a host is cancelled there at the next sync (the host is
+    authoritative); force declares it cancelled on the server at once — for a host that is down — and the cancel is
+    still delivered to the host when it comes back, so its own copy dies too."""
     now = time.time()
     with tx(db):
         db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (jid,))
-        r = db.execute("SELECT j FROM jobs WHERE id=? AND sent=0 AND tried=0 AND state IN ('pending','held')", (jid,)).fetchone()
-        n = db.execute("UPDATE jobs SET state='cancelled', j=? WHERE id=? AND sent=0 AND tried=0 AND state IN ('pending','held')",
-                       (pack(dict(unpack(r["j"]), ended=now)), jid)).rowcount if r else 0
-    if n:  # never left the server (one that may have reached a host is cancelled there, at the next sync)
+        if force:
+            r = db.execute("SELECT j FROM jobs WHERE id=? AND state NOT IN (%s)" % ",".join("?" * len(TERMINAL)),
+                           (jid,) + TERMINAL).fetchone()
+            n = db.execute("UPDATE jobs SET state='cancelled', j=? WHERE id=? AND state NOT IN (%s)" % ",".join("?" * len(TERMINAL)),
+                           (pack(dict(unpack(r["j"]), ended=now)), jid) + TERMINAL).rowcount if r else 0
+        else:
+            r = db.execute("SELECT j FROM jobs WHERE id=? AND sent=0 AND tried=0 AND state IN ('pending','held')", (jid,)).fetchone()
+            n = db.execute("UPDATE jobs SET state='cancelled', j=? WHERE id=? AND sent=0 AND tried=0 AND state IN ('pending','held')",
+                           (pack(dict(unpack(r["j"]), ended=now)), jid)).rowcount if r else 0
+    if n:  # never left the server, or forced while its host is down (a sync still tells the host when it returns)
         fire(dict(host=None, job=jid, kind="cancelled", ts=now, data=dict(id=jid, state="cancelled", final=True)))
         release_held(db)  # its dependents go with it
 
@@ -3445,6 +3785,75 @@ def set_stall_off(db, jid, off):
                       (pack(dict(unpack(r["j"]), stall_off=flag)), jid)).rowcount:
             return "waiting"
     raise Fail("%s kept changing; stall-kill not changed" % jid)
+
+
+def set_job_claims(db, jid, want):
+    """`tshed claim`: set a job's cores (cpus), RAM (mem_mb), GPU claim (gpus) and VRAM (vram_mb) by hand, waiting or
+    running; auto-fit is turned off for it. Returns its state on its host (or 'waiting')."""
+    if not want:
+        raise Fail("nothing to change: give -c CORES, -m MEM, -g GPUS or --vram VRAM")
+    for _ in range(2):
+        r = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        if r["state"] in TERMINAL:
+            raise Fail("%s is %s: only waiting, running or paused jobs can change claims" % (jid, r["state"]))
+        if want.get("gpus"):
+            check_gpus(db, r["host"], want["gpus"])
+        if r["sent"] or r["tried"]:
+            if not db.execute("SELECT 1 FROM hosts WHERE name=?", (r["host"],)).fetchone():
+                raise Fail("host %s is no longer registered" % r["host"])
+            got = host_answer(sync_host(r["host"], {"claims": {jid: want}}), "claimed", r["host"]).get(jid)
+            if not got:
+                raise Fail("%s is unknown on %s" % (jid, r["host"]))
+            if got.startswith("error: "):
+                raise Fail("%s on %s: %s" % (jid, r["host"], got[7:]))
+            return got
+        if db.execute("UPDATE jobs SET j=? WHERE id=? AND sent=0 AND tried=0",
+                      (pack(dict(unpack(r["j"]), adjust=0, **want)), jid)).rowcount:
+            return "waiting"
+    raise Fail("%s kept changing; claims not changed" % jid)
+
+
+def claims_text(want):
+    """'-c 4 -m 8G -g 0.5 --vram 6G' for a claims dict (the inverse of parse_claims)."""
+    out = []
+    if "cpus" in want:
+        out.append("-c %d" % want["cpus"])
+    if "mem_mb" in want:
+        out.append("-m %s" % fmt_mb(want["mem_mb"]) if want["mem_mb"] else "-m 0")
+    if want.get("gpus"):
+        out.append("-g %g" % want["gpus"])
+    if want.get("vram_mb"):
+        out.append("--vram %s" % fmt_mb(want["vram_mb"]))
+    return " ".join(out)
+
+
+def parse_claims(text):
+    """'-c 4 -m 8G -g 0.5 --vram 6G' (any subset) -> {cpus, mem_mb, gpus, vram_mb}."""
+    out, words = {}, shlex.split(text)
+    flags = {"-c": ("cpus", int), "--cpus": ("cpus", int), "-m": ("mem_mb", size), "--mem": ("mem_mb", size),
+             "-g": ("gpus", gpu_count), "--gpus": ("gpus", gpu_count), "--vram": ("vram_mb", size)}
+    while words:
+        w = words.pop(0)
+        if w not in flags or not words:
+            raise Fail("expected -c CORES, -m MEM, -g GPUS or --vram VRAM, got %r" % w)
+        key, conv = flags[w]
+        try:
+            out[key] = conv(words.pop(0))
+        except (ValueError, argparse.ArgumentTypeError) as e:
+            raise Fail("%s: %s" % (w, e))
+    if "cpus" in out and out["cpus"] < 1:
+        raise Fail("-c must be at least 1")
+    return out
+
+
+def current_claims(j):
+    """What a job holds (started) or will claim (waiting), as a claims dict: the TUI's starting point for `G`."""
+    held = json.loads(j["gpu"]) if j.get("gpu") else []
+    out = dict(cpus=len(parse_cores(j["cores"])) if j.get("cores") else j.get("cpus") or 1, mem_mb=j.get("mem_mb") or 0)
+    if j.get("gpus"):
+        out["gpus"] = (held[0][1] if held and held[0][1] < 1 else j["gpus"])
+        out["vram_mb"] = held[0][2] if held else j.get("vram_mb") or 0
+    return out
 
 
 def waiting_job(db, jid, what):
@@ -3951,6 +4360,19 @@ def resolve(db, prefix):
     if len(rows) != 1:
         raise Fail("%s: %s" % (prefix, "ambiguous job id (%s)" % " ".join(r[0] for r in rows[:6]) if rows else "no such job"))
     return rows[0][0]
+
+
+def toggle_smt(dest):
+    """Flip a host's placement between spread (one thread per physical core first) and pair (both threads of a core
+    first, filling an L3 group): config.json `"smt"`, read and written by rpc. Returns (new mode, host config)."""
+    ask = lambda req: json.loads(remote(dest, ["rpc"], json.dumps(req)))
+    cfg = ask(dict(config_get=True)).get("config")
+    if cfg is None:
+        raise Fail("the host did not return its config")
+    r = ask(dict(config_put=dict(smt="spread" if smt_pair(cfg) else "pair")))
+    if r.get("config_error") or "config" not in r:
+        raise Fail(r.get("config_error") or "the host's tshed is too old for this: run tshed install")
+    return r["config"]["smt"], r["config"]
 
 
 def config_cmd(a, known):
@@ -4566,9 +4988,9 @@ def host_head(gpu_w=3):
         "Host", "State", "Load", "CPU%", "Cores", "Mem free", "Used/Res", "Disk free", gpu_w, "GPU", "Run", "Que", "Seen", "Freq", "Notes")
 
 def job_head(tree_w=0):
-    """The jobs table's header; tree_w: the widest tree prefix in the list (tree_order), which widens Name."""
-    return "%-11s %3s %4s %4s  %-12s  %-8s  %9s  %9s  %5s  %4s  %11s  %-*s  %s" % (
-        "State", "CPU", "GPU", "Prio", "Host", "ID", "Time", "Progress", "Try", "CPU%", "Mem", NAME_MAX + tree_w, "Name", "Command")
+    """The jobs table's header. tree_w is accepted for old callers: Name is NAME_W wide with or without a tree."""
+    return "%-11s %3s %4s %4s  %-12s  %-*s  %9s  %9s  %5s  %4s  %4s  %4s  %11s  %-8s  %s" % (
+        "State", "CPU", "GPU", "Prio", "Host", NAME_W, "Name", "Time", "Progress", "Try", "CPU%", "GPU%", "Rate", "Mem", "ID", "Command")
 
 
 JOB_HEAD = job_head()
@@ -4611,6 +5033,39 @@ def fmt_dur(s, q=5):
     if s < 86400:
         return "%dh %02dm" % (s // 3600, s % 3600 // 60)
     return "%dd %02dh" % (s // 86400, s % 86400 // 3600)
+
+
+def fmt_si(v):
+    """A number with an SI prefix, three significant digits: 950, 12.4k, 1.00M, 3.2e+20 past P."""
+    for f, p in ((1e15, "P"), (1e12, "T"), (1e9, "G"), (1e6, "M"), (1e3, "k"), (1, "")):
+        if abs(v) >= f * 0.9995 or f == 1:
+            x = v / f
+            return ("%.0f" if abs(x) >= 99.95 else "%.1f" if abs(x) >= 9.995 else "%.2f" if x else "%.0f") % x + p
+
+
+def fmt_rate(v, unit=None):
+    """12.4k tok/s; 12.4k/s without a unit."""
+    return fmt_si(v) + (" %s/s" % unit if unit else "/s")
+
+
+def fmt_si4(v):
+    """A non-negative number in at most 4 characters with an SI prefix: 0.25 9.5 950 9.5k 12k 120k 1.2M; 999P past P."""
+    for f, p in ((1, ""), (1e3, "k"), (1e6, "M"), (1e9, "G"), (1e12, "T"), (1e15, "P")):
+        x = v / f
+        if p == "" and x < 0.995:
+            return ("%.2f" % x).lstrip("0") if x >= 0.005 else "0"
+        if x < 9.95:
+            return "%.1f%s" % (x, p)
+        if x < 999.5 if not p else x < 999.5 and len("%.0f%s" % (x, p)) <= 4:
+            return "%.0f%s" % (x, p)
+    return "999P"
+
+
+def job_rate(j):
+    """What the Rate column shows (per second, unit in show/detail): the current rate while the job runs, the average
+    once it is over, in 4 characters (12k); None if it counts nothing."""
+    v = j.get("rate") if j["state"] == "running" else j.get("rate_avg")
+    return None if v is None else fmt_si4(max(0.0, v))
 
 
 def fmt_short(s):
@@ -4674,7 +5129,8 @@ def job_times(j, clocks):
     started, paused_s = j.get("started"), j.get("paused_s") or 0
     if j["state"] in ("running", "paused"):
         j["t"] = (j.get("paused_at") or now if j["state"] == "paused" else now) - (started or now) - paused_s
-        j["cpu_pct"], j["rss_mb"] = live.get(j["host"], {}).get(j["id"]) or (None, None)
+        v = list(live.get(j["host"], {}).get(j["id"]) or ()) + [None] * 3  # hosts before GPU% send two values
+        j["cpu_pct"], j["rss_mb"], j["gpu_pct"] = v[:3]
     elif j["state"] in TERMINAL and started:
         j["t"] = (j.get("ended") or started) - started - paused_s
     elif j["state"] in TERMINAL:  # ended before it ever ran (cancelled while waiting)
@@ -4692,7 +5148,7 @@ def job_rank(j):
     return (0 if j["state"] in ("running", "paused") else 1, -j["prio"], j["created"], j["id"])
 
 
-TREE_DEPTH = 6  # levels of tree prefix drawn before a deep chain is cut to "…"
+TREE_DEPTH = 4  # levels of tree prefix drawn before a deep chain is cut to "…" (at most 12 columns: a name keeps 6 of NAME_W)
 
 
 def tree_order(jobs):
@@ -4720,7 +5176,7 @@ def tree_order(jobs):
         stack = [(root, "", True, 0)]  # iterative: a 1000-step pipeline must not hit the recursion limit
         while stack:
             j, prefix, last, depth = stack.pop()  # prefix: one '│  ' or '   ' per ancestor below the root
-            cap = 3 * (TREE_DEPTH - 1)  # ancestors' part: with '└─ ' and 4 letters of name it fits NAME_MAX
+            cap = 3 * (TREE_DEPTH - 1)  # ancestors' part: with '└─ ' and 4 letters of name it fits NAME_MAX (the prefix widens the column)
             if len(prefix) > cap:  # deep chains: keep the last levels, say the rest was cut
                 prefix = "…" + prefix[1 - cap:]
             j["tree"] = prefix + ("└─ " if last else "├─ ") if depth else ""
@@ -4863,6 +5319,7 @@ def host_segs(h, gpu_w=3):
     notes = h["err"] or "; ".join(n for n in (
         "agent down" if s and not s.get("agent") else "",
         "v%s, server is v%s: run tshed install" % (s.get("version"), VERSION) if s and s.get("version") != VERSION else "",
+        "SMT paired" if (s.get("topology") or {}).get("pair") else "",
         ", ".join(n for n in (battery_note(s), power_note(s)) if n),
         *warnings) if n)
     return [(HOST, "%-12s" % h["name"][:12]), ("", "  "), (state[0], "%-7s" % state[1]),
@@ -4952,10 +5409,34 @@ def gpu_desc(j):
     return ""
 
 
+def history_start(jobs):
+    """Where the finished jobs (the ones H hides) begin in an ordered job list, for the blank line between them and
+    the active ones; None when the list is all one or the other."""
+    i = len(jobs)
+    while i and jobs[i - 1]["state"] in TERMINAL:
+        i -= 1
+    return i if 0 < i < len(jobs) else None
+
+
+def window_rows(n, top, room, split):
+    """The job list's visible rows from `top`: job indexes, None for the blank line before `split` (history_start)
+    when it falls inside the window (not as its first row), at most `room` rows."""
+    rows, i = [], top
+    while len(rows) < room and i < n:
+        if i == split and rows:
+            rows.append(None)
+            if len(rows) == room:
+                break
+        rows.append(i)
+        i += 1
+    return rows
+
+
 def job_segs(j):
-    """Running jobs show live CPU% (of their assigned cores) and RSS; finished ones their peak RSS.
-    CPU, GPU and Mem's limit are the claims: what it asked for, or what a running job was fitted to."""
-    pct = j.get("cpu_pct")
+    """Running jobs show live CPU% (of their assigned cores), GPU% (of their GPU share; amber above it: shares are not
+    enforced) and RSS; finished ones their peak RSS. CPU, GPU and Mem's limit are the claims: what it asked for, or
+    what a running job was fitted to."""
+    pct, gpct = j.get("cpu_pct"), j.get("gpu_pct") if j["state"] == "running" else None
     used = j.get("rss_mb") if j["state"] in ("running", "paused") else j.get("peak_mb") or None if j["state"] in TERMINAL else None
     over = used is not None and j.get("mem_mb") and used > 0.9 * j["mem_mb"]
     cores, gpus, mem = job_claims(j)
@@ -4963,10 +5444,13 @@ def job_segs(j):
     segs = [state_seg(j), (fit(cores, j.get("cpus") or 1), " %3d" % cores),
             (fit(gpus, j.get("gpus") or None), " %4s" % (fmt_share(gpus) if gpus else "-")),
             (NUM, " %4d" % j["prio"]), ("", "  "), (HOST, "%-12s" % (j["host"] or "(any)")[:12]),
-            ("", "  %-8s  %9s  " % (j["id"], "(%s)" % fmt_dur(j["t"]) if j.get("waiting") else fmt_dur(j["t"]))), progress_seg(j), ("", "  "), (DIM, "%5s" % ("%d/%d" % (j.get("attempt") or 0, (j.get("retries") or 0) + 1))),
+            ("", "  "), *name_segs(j), ("", "  %9s  " % ("(%s)" % fmt_dur(j["t"]) if j.get("waiting") else fmt_dur(j["t"]))), progress_seg(j), ("", "  "),
+            (DIM, "%5s" % ("%d/%d" % (j.get("attempt") or 0, (j.get("retries") or 0) + 1))),
             (BOLD_RED if pct is not None and pct > 105 else "", "  %4s" % ("-" if pct is None else "%d%%" % round(pct))),
+            (YELLOW if gpct is not None and gpct > 105 else "", "  %4s" % ("-" if gpct is None else "%d%%" % round(gpct))),
+            ("", "  "), (DIM if job_rate(j) is None else "", "%4s" % (job_rate(j) or "-")),
             (BOLD_RED if over else "", "  %11s" % fmt_mem(used, mem)),
-            ("", "  "), *name_segs(j), ("", "  " + clean(j["cmd"]))]
+            ("", "  %-8s" % j["id"]), ("", "  " + clean(j["cmd"]))]
     if j["state"] == "queued":
         segs = [(DIM, t) for _, t in segs]
     elif j["state"] in TERMINAL and j["state"] != "done":
@@ -4978,9 +5462,10 @@ def job_segs(j):
 
 def name_segs(j):
     """The Name column: the dependency tree's prefix (tree_order), then the whole name; the column is as wide as
-    the widest prefix in the list plus NAME_MAX, so every row lines up."""
+    NAME_W wide in every row, so the prefix takes room from the name, which is cut to fit."""
     tree = j.get("tree") or ""
-    return [(DIM, tree), ("", "%-*s" % (NAME_MAX + (j.get("tree_w") or 0) - len(tree), clean(j.get("name") or "-")[:NAME_MAX]))]
+    room = NAME_W - len(tree)
+    return [(DIM, tree), ("", "%-*s" % (room, clean(j.get("name") or "-")[:room]))]
 
 
 def progress_seg(j):
@@ -5018,18 +5503,31 @@ def stage_segs(j):
     return segs
 
 
+def rate_segs(j):
+    """Count and rate of a job that reports --count; [] otherwise."""
+    if j.get("cnt") is None:
+        return []
+    unit = j.get("cnt_unit")
+    segs = [("", "   Count: "), (NUM, fmt_si(j["cnt"]) + (" " + unit if unit else ""))]
+    if j.get("rate") is not None and j["state"] == "running":
+        segs += [("", "   Rate: "), (NUM, fmt_rate(j["rate"], unit))]
+    if j.get("rate_avg") is not None:
+        segs += [("", "   Avg: "), (NUM, fmt_rate(j["rate_avg"], unit))]
+    return segs
+
+
 def progress_segs(j):
     """The checkpoint line of `show` and the detail view; empty for jobs that use none of it."""
-    if not (j.get("progress") or j.get("expect") or j.get("stall") or j.get("stall_off")):
+    if not (j.get("progress") or j.get("expect") or j.get("stall") or j.get("stall_off") or j.get("cnt") is not None):
         return []
     f, left = job_progress(j)
     stall = j.get("stall")
     if j.get("stall_off"):
         stall = "off (toggled)"
     elif stall:
-        stall = "%s%s" % (fmt_dur(stall, 1), " (or output)" if j.get("stall_on_log") else "")
+        stall = fmt_dur(stall, 1)
     elif stall is None and j.get("expect"):
-        stall = "2x expected per step (>=10s) + time ahead of pace"
+        stall = "%s (a quarter of expect, at least 20m)" % fmt_dur(stall_limit(j), 1)
     else:
         stall = "-"
     ago = j["now"] - j["beat"] if j["state"] in ("running", "paused") and j.get("beat") else None
@@ -5037,6 +5535,7 @@ def progress_segs(j):
             *([("", "   Done: "), (NUM, "%d%%" % (100 * f))] if f is not None else []),
             *([("", "   ETA: "), (progress_seg(j)[0], fmt_dur(left))] if left is not None else []),
             *([(DIM, "   (updated %s ago)" % fmt_dur(ago))] if ago is not None else []),
+            *rate_segs(j),
             ("", "   Expect: %s   Stall after: %s" % (fmt_dur(j["expect"], 1) if j.get("expect") else "-", stall))]
 
 
@@ -5052,8 +5551,10 @@ def meta_segs(j):
             *([("", "   GPU: "), (NUM, gpu_desc(j))] if gpu_desc(j) else []),
             *([("", "   RAM claim: "), (YELLOW, "%s (asked %s)" % (fmt_mem(mem, 0), fmt_mem(j["mem_mb"], 0)))] if live and mem != (j.get("mem_mb") or None) else []),
             ("", "   Mem peak: %s%s" % (lim("peak_mb", lambda v: "%dM" % v), " of %dM" % j["mem_mb"] if j.get("mem_mb") else "")),
-            *([("", "   CPU%%: %s   Mem: %s" % ("-" if j.get("cpu_pct") is None else "%d%%" % round(j["cpu_pct"]),
-                                              fmt_mem(j.get("rss_mb"), j.get("mem_mb"))))] if j["state"] == "running" else []),
+            *([("", "   CPU%%: %s%s   Mem: %s" % ("-" if j.get("cpu_pct") is None else "%d%%" % round(j["cpu_pct"]),
+                                                "   GPU%%: %s" % ("-" if j.get("gpu_pct") is None else "%d%% of its %s" % (
+                                                    round(j["gpu_pct"]), "share" if j.get("gpu") else "GPU"))
+                                                if j.get("gpu") or j.get("gpu_pct") is not None else "", fmt_mem(j.get("rss_mb"), j.get("mem_mb"))))] if j["state"] == "running" else []),
             ("", "   Timeout: %s" % lim("timeout", lambda v: fmt_dur(v, 1))), ("", "   rc: "),
             (GREEN if j.get("rc") == 0 else BOLD_RED if j.get("rc") else DIM, "-" if j.get("rc") is None else str(j["rc"])),
             ("", "   %s: %s" % ("Waiting" if j.get("waiting") else "Ran", "(%s)" % fmt_dur(j["t"]) if j.get("waiting") else fmt_dur(j["t"]))),
@@ -5155,7 +5656,7 @@ def tui(interval):
     apply_theme(paint_bg=True)
     themes = theme_names()
     st: dict = dict(sel=0, top=0, query="", hide=False, detail=None, scroll=None, msg=("", ""), prompt=None, rest=(None, 0.0),
-                    fetching=False, fetched=0, synced=0, row0=0, rows=0, syncing=False, where=None, marks=set())
+                    fetching=False, fetched=0, synced=0, row0=0, rows=0, vis=[], syncing=False, where=None, marks=set())
     wake, stop = threading.Event(), threading.Event()
     logs: dict = {}  # job id -> (its state when fetched, None = refetch; log text), most recent last
     redraw_r, redraw_w = os.pipe()  # background results wake the screen loop, which otherwise waits on keys
@@ -5306,11 +5807,20 @@ def tui(interval):
         # 3. jobs
         L.extend(table_head("  " + job_head(jobs[0].get("tree_w") or 0 if jobs else 0), W))
         room = max(1, H - len(L) - 3)
-        st["top"] = max(0, min(st["top"], st["sel"], len(jobs) - room))
+        split = history_start(jobs)
+        st["top"] = max(0, min(st["top"], st["sel"], len(jobs) - room + (split is not None)))
         if st["sel"] >= st["top"] + room:
             st["top"] = st["sel"] - room + 1
-        st.update(row0=len(L) + 1, rows=min(room, len(jobs) - st["top"]))
-        for i, j in enumerate(jobs[st["top"]:st["top"] + room], st["top"]):
+        vis = window_rows(len(jobs), st["top"], room, split)
+        while jobs and st["sel"] not in vis and st["sel"] > st["top"]:  # the blank line pushed the selection off the end
+            st["top"] += 1
+            vis = window_rows(len(jobs), st["top"], room, split)
+        st.update(row0=len(L) + 1, rows=len(vis), vis=vis)
+        for i in vis:
+            if i is None:  # between the active jobs and the history
+                L.append("")
+                continue
+            j = jobs[i]
             job_times(j, clocks)  # only the rows drawn: the cached list's times are as old as their last change
             gutter = (KEY, "◆ ") if j["id"] in st["marks"] else ("", "  ")  # X / ctrl-click marks
             if i == st["sel"]:  # SEL_FLAT (ratatui's reversed row): the bar's own text color, no per-cell colors
@@ -5326,8 +5836,8 @@ def tui(interval):
         L.append(help_line(([("E", "rerun %d marked" % n), ("K", "cancel"), ("P", "prio"), ("Z", "pause/resume"), ("Y", "copy %d commands" % n),
                              ("X", "mark"), ("^A", "mark shown"), ("U", "unmark all")]
                             if n else [("X", "mark"), ("Y", "copy cmd"), ("Z", "pause/resume")]) + [("Enter/→", "detail"), ("W", "where"), ("N", "new"),
-                            ("S", "sub-job of %d marked" % n if n else "sub-job"), ("K", "cancel"), ("E", "rerun"), ("P", "prio"), ("F", "force"), ("M", "move"),
-                            ("A", "attach"), ("O", "shell"), ("H", "show done" if st["hide"] else "hide done"), ("C", "config"),
+                            ("S", "sub-job of %d marked" % n if n else "sub-job"), ("K", "cancel"), ("E", "rerun"), ("P", "prio"), ("F", "force"), ("M", "move"), ("G", "claims"),
+                            ("A", "attach"), ("O", "shell"), ("H", "show done" if st["hide"] else "hide done"), ("C", "config"), ("L", "SMT placement"),
                             ("T", "theme"), ("B/D", "contrast"), ("R", "refresh"), ("Esc", "exit")], W))
         age = "syncing…" if st["syncing"] and not st["synced"] else "synced %s ago" % fmt_dur(time.time() - st["synced"]) if st["synced"] else "not synced yet"
         L.append(styled([(DIM, "Server: %s   (%d/%d jobs shown)   " % (HOME.replace(os.path.expanduser("~"), "~"), len(jobs), total)),
@@ -5370,7 +5880,7 @@ def tui(interval):
         L.append(styled([st["msg"]], W) if st["msg"][1] else styled([(DIM, "Scroll: %d-%d/%d%s" % (
             top + 1, min(len(lines), top + room), len(lines), "   (following)" if st["scroll"] is None and j["state"] == "running" else "")
             if lines else "No output yet" if j["sent"] else "Not on a host yet")], W))
-        L.append(help_line([("Esc/←", "back"), ("↑/↓", "scroll"), ("W", "where"), ("Z", "pause/resume"), ("K", "cancel"), ("E", "rerun"), ("P", "prio"), ("F", "force"), ("M", "move"), ("A", "attach"), ("O", "shell"), ("C", "config"), ("R", "refresh")], W))
+        L.append(help_line([("Esc/←", "back"), ("↑/↓", "scroll"), ("W", "where"), ("Z", "pause/resume"), ("K", "cancel"), ("E", "rerun"), ("P", "prio"), ("F", "force"), ("M", "move"), ("G", "claims"), ("A", "attach"), ("O", "shell"), ("C", "config"), ("R", "refresh")], W))
         return L, H
 
     cache = JobList()
@@ -5431,10 +5941,13 @@ def tui(interval):
                 if button in (64, 65):
                     step = -1 if button == 64 else 1
                 elif button in (0, 8, 16) and m.group(4) == "M" and not st["detail"] and st["row0"] <= row < st["row0"] + st["rows"]:
-                    if button:  # alt- or ctrl-click: toggle the mark, as in a file manager
-                        mark = st["top"] + row - st["row0"]
+                    at = st["vis"][row - st["row0"]]  # None: the blank line between active jobs and history
+                    if at is None:
+                        pass
+                    elif button:  # alt- or ctrl-click: toggle the mark, as in a file manager
+                        mark = at
                     else:
-                        click = st["top"] + row - st["row0"]
+                        click = at
             elif key in KEYS_UP + KEYS_DOWN:
                 step = -1 if key in KEYS_UP else 1
             elif key in KEYS_PGUP + KEYS_PGDN:
@@ -5497,6 +6010,22 @@ def tui(interval):
                 flat = (st.get("theme") or current_theme()) in ("default", "mono")
                 say("Contrast: %g/%g%s   [B] more  [D] less%s" % (n, CONTRAST_MAX, " (colors as published)" if not n else "",
                                                              "   (no effect on the %s theme: [T])" % (st.get("theme") or current_theme()) if flat else ""), KEY)
+            elif key == "L":  # placement on a host: one thread per core first, or both threads of a core first
+                def flip(name):
+                    name = name.strip()
+                    if name not in dests:
+                        return say("Unknown host %r" % name, BOLD_RED)
+                    try:
+                        mode, hcfg = toggle_smt(dests[name])
+                    except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
+                        return say("Placement on %s unchanged: %s" % (name, e), BOLD_RED)
+                    topo = next(((h["s"] or {}).get("topology") for h in hosts if h["name"] == name), None)
+                    say("%s: %s   [L] again to switch back%s" % (
+                        name, "SMT paired: both threads of a core, then the next core, inside one L3 group" if mode == "pair"
+                        else "SMT spread: one thread per physical core first", "   (running jobs re-pinned within ~2s)" if (topo or {}).get("smt") else
+                        "   (no SMT siblings seen on this host: no effect)"), KEY)
+                    wake.set()
+                st["prompt"] = ("Switch SMT placement (spread/pair) on host:", cur["host"] if cur and cur.get("host") else "", flip)
             elif key == "C":
                 ok, msg = edit_cfg(load_cfg(), "local %s" % P("config.json"), save_cfg, run_fg)
                 say(msg, GREEN if ok else BOLD_RED)
@@ -5646,6 +6175,16 @@ def tui(interval):
                         background(lambda tdb: say("%s: %s" % (jid, "; ".join(edit_job(tdb, jid, host=host))), GREEN))
                 st["prompt"] = ("Move %s (on %s) to host [%s|any]:" % (cur["id"], cur["host"] or "(any)",
                                                                       "|".join(n for n in dests if n != cur["host"])), "", move)
+            elif key == "G" and cur and cur["state"] not in TERMINAL:
+                def claim(text, jid=cur["id"]):
+                    try:
+                        want = parse_claims(text)
+                    except Fail as e:
+                        return say(str(e), BOLD_RED)
+                    if want:
+                        say("Claiming %s for %s…" % (claims_text(want), jid), YELLOW)
+                        background(lambda tdb: say("%s: %s, %s (auto-fit off)" % (jid, claims_text(want), set_job_claims(tdb, jid, want)), GREEN))
+                st["prompt"] = ("Claims for %s [edit, Enter]:" % cur["id"], claims_text(current_claims(cur)), claim)
             elif key in ("A", "O") and cur and cur["host"] in dests and (key == "O" or cur["sent"]):
                 argv = attach_argv(dests[cur["host"]], cur["id"] if key == "A" else None)
                 run_fg(argv)
@@ -5705,7 +6244,10 @@ def overview(db, n=30, show_all=False):
     print(paint("---LS", DIM))
     if jobs:
         print(paint(job_head(jobs[0].get("tree_w") or 0)[:width], BOLD))
-        for j in jobs[:n - 1]:
+        split = history_start(jobs[:n - 1])
+        for i, j in enumerate(jobs[:n - 1]):
+            if i == split:
+                print()
             print(styled(job_segs(j), width)) if colors() else out(job_segs(j))
     else:
         print("no jobs" if show_all else "no active jobs (ls -a shows finished ones)")
@@ -5835,9 +6377,21 @@ def build_parser():
     s.add_argument("-i", "--interval", type=float, default=5, help="poll seconds")
     s = sub.add_parser("cancel", help="cancel queued or running jobs")
     s.add_argument("ids", nargs="+", metavar="ID")
+    s.add_argument("-f", "--force", action="store_true",
+                   help="declare it cancelled now, without asking its host: for a host that is down. The host still hears the cancel when it comes back")
     s = sub.add_parser("prio", help="change a waiting job's priority")
     s.add_argument("id")
     s.add_argument("prio", type=int)
+    s = sub.add_parser("claim", help="set a job's cores, RAM, GPU share or VRAM by hand, even while it runs",
+                       description="Change what a waiting, running or paused job claims; give any of the flags. A running job "
+                                   "gets more cores, RAM, GPU share or VRAM at once if its host has them free (it keeps the "
+                                   "GPUs it holds), and -m is also its new RSS limit. Auto-fit to measured use is turned off "
+                                   "for the job, so what you set stays.")
+    s.add_argument("id")
+    s.add_argument("-c", "--cpus", type=int, help="cores")
+    s.add_argument("-m", "--mem", type=size, help="RAM to claim and RSS limit, e.g. 16G (0 = none)")
+    s.add_argument("-g", "--gpus", type=gpu_count, help="GPU share of one (0.5), or the whole number it already holds")
+    s.add_argument("--vram", type=size, help="GPU memory per GPU, e.g. 12G")
     s = sub.add_parser("edit", help="change a waiting job: priority, host, or force it to start now",
                        description="Edit a held, pending or queued job. -H moves it to another host ('any' unpins it); a job "
                                    "already queued on a host is withdrawn from there first, only if it has not started. "
@@ -5895,8 +6449,13 @@ def build_parser():
                        description="Write a checkpoint for the running job to $TINYSHED_PROGRESS. Every call resets the "
                                    "--stall clock; a leading DONE/TOTAL or PCT% gives the dashboard a percentage and an ETA. "
                                    "Outside a tshed job it does nothing, so scripts run unchanged elsewhere. "
-                                   "Without python: printf '%s\\n' \"3/10 msg\" > \"$TINYSHED_PROGRESS\".")
+                                   "Without python: printf '%s\\n' \"3/10 msg\" > \"$TINYSHED_PROGRESS\". "
+                                   "--count N reports a cumulative counter (tokens, FLOPs, samples); tshed shows its rate "
+                                   "over the last minute of running time and its average. Without python: "
+                                   "printf '%s tok\\n' \"$n\" > \"$TINYSHED_COUNT\".")
     s.add_argument("words", nargs="*", metavar="[DONE/TOTAL|PCT%] MESSAGE")
+    s.add_argument("--count", type=float, metavar="N", help="cumulative count so far (tokens, FLOPs, ...): tshed shows its rate")
+    s.add_argument("--unit", metavar="UNIT", help="what --count counts, one word: tok, flop, sample (shown as UNIT/s)")
     s = sub.add_parser("completion", help="print a shell completion script")
     s.add_argument("shell", choices=("fish", "zsh", "bash"))
     public = [c.dest for c in sub._choices_actions]
@@ -5934,7 +6493,7 @@ def completion(shell, sub, public):
             if act.option_strings and act.dest != "help":
                 flags.append((act.option_strings, act.nargs != 0, act.help))
             elif act.dest in ("id", "ids") and name != "owner":
-                kind = "active" if name in ("wait", "cancel", "prio", "edit", "pause", "resume") else "jobs"
+                kind = "active" if name in ("wait", "cancel", "prio", "edit", "claim", "pause", "resume") else "jobs"
             elif act.dest in ("hosts", "host", "candidates") or (act.dest == "names" and name == "uninstall"):
                 kind = "hosts"
             elif act.dest == "shell":
@@ -5987,18 +6546,31 @@ def complete(db, kind):
             print("%s\t%s %s %s: %s" % (r["id"], b.get("name") or "-", r["state"], r["host"] or "(any)", clean(b.get("cmd"))[:40]))
 
 
-def progress_cmd(words):
-    """`tshed progress`: one atomic write of the checkpoint file the job's watchdog polls."""
-    path = os.environ.get("TINYSHED_PROGRESS")
-    if not path:
-        return 0
-    tmp = "%s.%d" % (path, os.getpid())
-    try:
-        with open(tmp, "w") as f:
-            f.write(" ".join(words) + "\n")
-        os.replace(tmp, path)
-    except OSError as e:
-        raise Fail("progress: %s" % e)
+def progress_cmd(words, count=None, unit=None):
+    """`tshed progress`: one atomic write of the checkpoint file the job's watchdog polls, and of the counter file
+    with --count. --count alone leaves the checkpoint as it was."""
+    if unit is not None and count is None:
+        raise Fail("progress: --unit needs --count")
+    if unit is not None and (not unit or any(c.isspace() for c in unit)):
+        raise Fail("progress: --unit is one word, e.g. tok, flop, sample")
+    if count is not None and not math.isfinite(count):
+        raise Fail("progress: --count must be a finite number")
+    writes = []
+    if words or count is None:
+        writes.append(("TINYSHED_PROGRESS", " ".join(words)))
+    if count is not None:
+        writes.append(("TINYSHED_COUNT", "%.17g%s" % (count, " " + unit if unit else "")))
+    for var, text in writes:
+        path = os.environ.get(var)
+        if not path:  # outside a job (or, for the count, under a watchdog older than --count)
+            continue
+        tmp = "%s.%d" % (path, os.getpid())
+        try:
+            with open(tmp, "w") as f:
+                f.write(text + "\n")
+            os.replace(tmp, path)
+        except OSError as e:
+            raise Fail("progress: %s" % e)
     return 0
 
 
@@ -6023,7 +6595,7 @@ def main():
     if a.op == "_run":
         return run_job(a.id)
     if a.op == "progress":
-        return progress_cmd(a.words)
+        return progress_cmd(a.words, a.count, a.unit)
     if a.op == "completion":
         return print(completion(a.shell, sub, public))
 
@@ -6155,7 +6727,7 @@ def _main_db(db, a):
                 and (not a.owner or a.owner in (j.get("owner") or "")) and (not mine or j.get("owner") == mine)]
         if a.json:
             keys = ("id", "name", "host", "state", "prio", "attempt", "rc", "cmd", "created", "started", "ended", "peak_mb",
-                    "cpus", "mem_mb", "gpus", "vram_mb", "adjust", "cores", "gpu", "mem_claim", "cpu_pct", "rss_mb", "timeout", "expect", "stall", "stall_off", "progress", "beat", "paused_s", "stage", "owner", "parents", "why")
+                    "cpus", "mem_mb", "gpus", "vram_mb", "adjust", "cores", "gpu", "mem_claim", "cpu_pct", "gpu_pct", "rss_mb", "timeout", "expect", "stall", "stall_off", "progress", "beat", "cnt", "cnt_unit", "rate", "rate_avg", "paused_s", "stage", "owner", "parents", "why")
             for j in jobs:
                 f, left = job_progress(j)
                 print(json.dumps(dict({k: j.get(k) for k in keys}, done=f, eta=left, **{"wait" if j.get("waiting") else "ran": round(j["t"], 1)})))
@@ -6165,7 +6737,10 @@ def _main_db(db, a):
             width = shutil.get_terminal_size().columns - 1 if colors() else 10 ** 6
             jobs = tree_order(jobs)
             print(paint(job_head(jobs[0]["tree_w"])[:width], BOLD))
-            for j in jobs:
+            split = history_start(jobs)
+            for i, j in enumerate(jobs):
+                if i == split:  # active above, history below
+                    print()
                 print(styled(job_segs(j), width)) if colors() else out(job_segs(j))
     elif a.op == "show":
         jid = resolve(db, a.id)
@@ -6277,7 +6852,7 @@ def _main_db(db, a):
                                                                         "Expect", "Peak mem", "Last run"), BOLD))
         for g in rows:
             ratio = g["median"] / g["expect"] if g["median"] and g["expect"] else None
-            out([("", "%-16s" % clean(g["name"])[:NAME_MAX]), (NUM, " %5d %5d" % (g["runs"], g["done"])),
+            out([("", "%-*s" % (NAME_MAX, clean(g["name"])[:NAME_MAX])), (NUM, " %5d %5d" % (g["runs"], g["done"])),
                  (BOLD_RED if g["failed"] else DIM, " %6d" % g["failed"]), (BOLD_RED if g["fail_pct"] >= 50 else "", " %4d%%" % g["fail_pct"]),
                  ("", "  %9s %9s %9s  " % (d(g["median"]), d(g["p90"]), d(g["max"]))),
                  (YELLOW if ratio and not 0.5 <= ratio <= 1.5 else "", "%9s" % d(g["expect"])),
@@ -6322,11 +6897,18 @@ def _main_db(db, a):
     elif a.op == "cancel":
         ids = [resolve(db, i) for i in a.ids]
         for jid in ids:
-            cancel(db, jid)
-        sync_all()
+            cancel(db, jid, force=a.force)
+        if not a.force:  # forced: do not sit out an unreachable host's ssh timeout; the serve loop delivers it
+            sync_all()
         for jid in ids:
             s = db.execute("SELECT state FROM jobs WHERE id=?", (jid,)).fetchone()[0]
             print(jid, s if s in TERMINAL else "cancelling")
+    elif a.op == "claim":
+        jid = resolve(db, a.id)
+        want = {k: v for k, v in (("cpus", a.cpus), ("mem_mb", a.mem), ("gpus", a.gpus), ("vram_mb", a.vram)) if v is not None}
+        if "cpus" in want and want["cpus"] < 1:
+            raise Fail("-c must be at least 1")
+        print(jid, set_job_claims(db, jid, want), claims_text(want))
     elif a.op == "edit":
         jid = resolve(db, a.id)
         if a.prio is None and a.host is None and not a.force:

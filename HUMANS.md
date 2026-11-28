@@ -83,9 +83,13 @@ tshed wait 3f9          # blocks until it finishes; exit code tells you how it w
 ```
 
 While it runs, `ls` shows the job's own `CPU%` (the busy share of the cores it was given, so a
-`-c 2` job using one core reads 50%) and `Mem` (live RAM over its `-m` limit, like `0.3/3.2G`).
+`-c 2` job using one core reads 50%), for a GPU job `GPU%` (how busy its GPU is, as a share of what it
+claimed: 20% busy on `-g 0.25` reads 80%, and above 100% it is using more than it claimed) and `Mem` (live
+RAM over its `-m` limit, like `0.3/3.2G`). On Apple Silicon Macs every job shows `GPU%`, with or without `-g`
+(without it, as a share of the whole GPU), read from the GPU driver per process without root; `-g` works there
+too, the Mac's GPU being GPU 0.
 
-`-n` names the job (required; up to 16 characters, no spaces).
+`-n` names the job (required; up to 18 characters, no spaces; `ls` shows the first 12).
 
 Everything after `--` runs on the host through `bash -c`, in your home directory, with stdout and
 stderr captured to `~/.tinyshed/logs/ID.log` on that host. The environment is a plain non-login
@@ -105,7 +109,7 @@ tshed submit -n train -H gpu1 -p 10 -c 8 -m 32G -g 1 -t 12h -r 2 -C ~/proj -- py
 | `-g 1` | reserves one GPU for it alone (`CUDA_VISIBLE_DEVICES` is set); `-g 2` two, `-g 0.25` a quarter of one that others may share; `--vram 6G` reserves GPU memory per GPU |
 | `-t 12h` | kills it after 12 hours → `timeout` |
 | `-x 6h` | expected runtime: the timeout becomes 12h unless `-t` says otherwise, and you get an ETA |
-| `--stall 15m` | kills it after 15 minutes without a progress checkpoint → `stalled` |
+| `--stall 15m` | kills it after 15 minutes without a progress checkpoint or any output → `stalled` (with `-x` and no `--stall`: a quarter of `-x`, at least 20 min) |
 | `-r 2` | up to 2 retries with doubling backoff, by default only after `error` or `lost` |
 
 A host starts jobs strictly in priority order as cores, RAM and GPUs free up. A big job at the head of
@@ -117,9 +121,20 @@ Claims are usually generous, so after two minutes the host fits them to what the
 drops to 5 GB. Memory claims grow back if use grows. The `CPU`, `GPU` and `Mem` columns turn amber when a
 claim was fitted; `--no-adjust` keeps the claims as submitted.
 
+To give a job more (or less), running or not: `tshed claim ID -c 8 -m 32G` (`-g 0.5`, `--vram 12G` for
+GPUs), or `G` in the dashboard, which opens its current claims to edit. A running job gets them at once if
+the host has them free, and auto-fit is turned off for it so they stay. It keeps the GPUs it holds; only
+the share and VRAM change.
+
 Which cores a job gets follows the CPU's layout: its own physical cores (no other job on their second
 thread) inside one L3 cache group (an AMD CCX) where it fits. GPU jobs get the fastest cores, CPU-only jobs
 on a GPU box the slowest, so GPU feeders are not starved.
+
+By default a job gets one thread on each of as many physical cores as it asks for. A host can pair them instead:
+press `L` in the dashboard, Enter (the selected job's host is filled in), and from then on a job gets both threads
+of a core before the next, staying in one L3 group. A 16-CPU job on the 9955HX then runs on `0-7,16-23` (one CCD)
+instead of `0-15` (both CCDs). `L` again switches back. Running jobs move too, within about two seconds,
+without restarting; `hosts` shows `SMT paired` while it is on.
 
 Without `-H`, a job goes to the best box that has room, judged by benchmark scores:
 
@@ -135,6 +150,7 @@ tshed edit train -p 50          # new priority
 tshed edit train -H gpu2        # move it to another host (-H any: let the server choose)
 tshed edit train --force        # start it now, ahead of the queue, even on busy cores
 tshed cancel train
+tshed cancel train -f           # its host is down: cancelled here now; it still hears it when back
 ```
 
 A move only happens if the job has not started on its current host; otherwise nothing changes.
@@ -152,11 +168,19 @@ done
 ```
 
 `tshed progress` exists on every host inside a job, and does nothing when the script runs outside
-tshed. With `-x` and a `DONE/TOTAL` (or `PCT%`) checkpoint, a step that takes more than twice its share of
-the expected time kills the job as `stalled`. The share is measured by what each checkpoint advanced, so
-reporting every item, every 1000th or every 10% all work, and the limit is never below 10 s; `--stall DUR` sets a fixed limit instead. The dashboard's
-Progress column shows percent and ETA. For a command you cannot edit that prints as it works,
-`--stall 15m --stall-on-log` treats its output as the heartbeat. If a job stops reporting but is still doing useful work, `tshed stall ID --off` disables the kill for that job alone without losing its limit; `tshed stall ID --on` restores it (within ~2 s, running jobs included). Details: README, Progress checkpoints.
+tshed. With `-x`, a job that goes a quarter of it (at least 20 min) without a checkpoint or any output is killed
+as `stalled`; `--stall DUR` sets the limit instead. Output counts, so a command that prints as it works
+needs no checkpoints. The dashboard's Progress column shows percent and ETA. If a job stops reporting but is still doing useful work, `tshed stall ID --off` disables the kill for that job alone without losing its limit; `tshed stall ID --on` restores it (within ~2 s, running jobs included). Details: README, Progress checkpoints.
+
+To see throughput, also report a running total with `--count`. tshed shows it as a rate in the Rate column,
+and the job detail adds the count and the average:
+
+```sh
+tshed progress "$step/$steps" --count "$tokens_so_far" --unit tok    # Rate: 12.4k tok/s
+```
+
+The rate covers the last minute of running time, and the average covers the whole run; time paused is left
+out of both. Details: README, Throughput.
 
 ### Pause, search, history
 
